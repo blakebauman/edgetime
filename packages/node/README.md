@@ -40,7 +40,10 @@ The handler receives `(request, env, ctx)`. `env` is the value you pass in the o
   the Fetch API cannot represent, is answered with `405`.
 - A request body the handler did not finish reading is read and dropped after the response, up
   to 1 MiB, so the connection can carry the next request. A larger remainder closes the
-  connection.
+  connection. On HTTP/2 the stream is closed as soon as the response is sent, which tells the
+  client to stop uploading and leaves the connection's other streams alone.
+- On HTTP/2 a `Host` header is not passed to the handler; the host is `:authority`.
+- A response with a non-zero `Content-Length` and no body fails, except for `HEAD` and `304`.
 - A `HEAD` response is sent without a body, and the body's source is cancelled.
 - `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade` and `Proxy-Connection` response
   headers are not sent.

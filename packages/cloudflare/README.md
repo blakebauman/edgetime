@@ -57,7 +57,9 @@ than a confirmed token is a failure with a `reason`.
 
 ```ts
 import { connectingIp, verifyTurnstile } from '@edgetime/cloudflare';
+import { HttpError, readForm } from '@edgetime/http';
 
+const form = await readForm(request);
 const check = await verifyTurnstile({
   secret: env.TURNSTILE_SECRET,
   token: form.get('cf-turnstile-response'),
@@ -125,6 +127,7 @@ cheaper and faster but counts per location; use this when a limit must hold exac
 
 Counts are kept per key and per `limit` and `period`, so two limiters on one namespace do not
 share a count when their keys coincide. Changing a limiter's settings starts its counts afresh.
+`period` is from 0.001 seconds to 366 days; anything else throws.
 
 Export the class from the Worker entry and declare it with SQLite storage:
 

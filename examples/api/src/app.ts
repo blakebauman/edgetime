@@ -116,7 +116,7 @@ const v1 = new Router<App>()
     await writeAll(
       [() => c.env.files.put(key, bytes), replica && (() => replica.put(key, bytes))],
       {
-        onError: (error) => log.error('replica write failed', { key, error }),
+        onError: (error) => log.error('replica write failed', { file: key, error }),
         waitUntil: (pending) => c.ctx.waitUntil(pending),
       },
     );
@@ -128,7 +128,10 @@ const v1 = new Router<App>()
     // A store that is down may hold the file, so that is "try again", not "no such file".
     const object = await firstAvailable(
       [() => c.env.files.get(key), replica && (() => replica.get(key))],
-      { onError: (error, index) => log.warn('file read failed', { key, source: index, error }) },
+      {
+        onError: (error, index) =>
+          log.warn('file read failed', { file: key, source: index, error }),
+      },
     ).catch((cause: unknown) => {
       throw new HttpError(503, { detail: 'File storage is unavailable', cause });
     });

@@ -23,7 +23,8 @@ export interface CachedOptions {
 
 function cacheUrl(key: string): string {
   // The Cache API is keyed by URL. `.invalid` can never be a real origin.
-  return `https://cache.invalid/${encodeURIComponent(key)}`;
+  // In the query, not the path: a path of `.` or `..` would be normalised away.
+  return `https://cache.invalid/?key=${encodeURIComponent(key)}`;
 }
 
 /**

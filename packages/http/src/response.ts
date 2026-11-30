@@ -19,7 +19,7 @@ export function html(body: string, init?: number | ResponseInit): Response {
   return respond(body, 'text/html; charset=utf-8', init);
 }
 
-export function noContent(headers?: HeadersInit): Response {
+export function noContent(headers?: ConstructorParameters<typeof Headers>[0]): Response {
   return new Response(null, headers ? { status: 204, headers } : { status: 204 });
 }
 

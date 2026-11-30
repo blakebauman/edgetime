@@ -8,7 +8,7 @@
     "node": ">=24.13"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "pnpm clean && tsc -b",
     "check-types": "tsc -b && tsc -p tsconfig.test.json && pnpm -r --if-present check-types",
     "test": "node --test 'packages/*/test/*.test.ts' 'examples/node/test/*.test.ts'",
     "test:workers": "pnpm -r --if-present test:workers",

@@ -115,7 +115,7 @@ test('cached loads once, then serves from the cache', async () => {
   assert.deepEqual(await cached(options, load), { n: 1 });
   assert.equal(loads, 1);
   const [key, stored] = [...store][0]!;
-  assert.equal(key, 'https://cache.invalid/grant%2Fv1%2Fabc');
+  assert.equal(key, 'https://cache.invalid/?key=grant%2Fv1%2Fabc');
   assert.equal(stored.headers.get('cache-control'), 'max-age=60');
 
   assert.deepEqual(await cached({ ...options, cache: undefined }, load), { n: 2 });

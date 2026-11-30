@@ -81,21 +81,29 @@ export function toRequest(
   if (host !== undefined && url.hostname !== host.replace(/:\d+$/, '').toLowerCase()) {
     throw new TypeError('Malformed Host header');
   }
+  const http2 = incoming.httpVersionMajor >= 2;
   const headers = new Headers();
   const raw = incoming.rawHeaders;
   for (let i = 0; i < raw.length; i += 2) {
     const name = raw[i]!;
     // HTTP/2 pseudo-headers are not valid header names in the Fetch API.
-    if (name.charCodeAt(0) !== 58) headers.append(name, raw[i + 1]!);
+    if (name.charCodeAt(0) === 58) continue;
+    // On HTTP/2 the host is `:authority`; a `host` header beside it could say something else.
+    if (http2 && name.toLowerCase() === 'host') continue;
+    headers.append(name, raw[i + 1]!);
   }
 
   const controller = new AbortController();
+  const abort = (): void => controller.abort();
   incoming.once('close', () => {
-    if (!incoming.complete) controller.abort();
+    if (!incoming.complete) abort();
   });
-  // A client that goes away while the handler is still working has also given up.
+  // An HTTP/2 stream the client reset reports itself as complete, so it is told apart by event.
+  if (http2) incoming.once('aborted', abort);
+  // A client that goes away while the handler is still working has also given up. On HTTP/2
+  // the response only counts as finished once the stream has closed, so "ended" is the test.
   outgoing?.once('close', () => {
-    if (!outgoing.writableFinished) controller.abort();
+    if (!(http2 ? outgoing.writableEnded : outgoing.writableFinished)) abort();
   });
 
   const method = incoming.method ?? 'GET';
@@ -143,6 +151,17 @@ export async function sendResponse(response: Response, outgoing: ServerResponse)
   if (cookies.length > 0) outgoing.setHeader('set-cookie', cookies);
 
   if (!response.body) {
+    // A length that promises a body which is not there would make the peer read the next
+    // response as this one's body. HEAD and 304 describe a body they do not carry.
+    const promised = outgoing.getHeader('content-length');
+    if (
+      promised !== undefined &&
+      Number(promised) !== 0 &&
+      outgoing.req.method !== 'HEAD' &&
+      response.status !== 304
+    ) {
+      throw new Error('Response has a Content-Length but no body');
+    }
     outgoing.end();
     return;
   }
@@ -186,12 +205,13 @@ const MAX_DISCARD = 1024 * 1024;
  */
 async function discardBody(request: Request, incoming: IncomingMessage): Promise<void> {
   const body = request.body;
+  // An HTTP/2 stream is closed as soon as its response is sent; see `closeWhenAnswered`.
+  if (incoming.httpVersionMajor >= 2) return;
   if (body === null || incoming.complete || incoming.destroyed) return;
   // Cancelling the body would stop the reading but leave the connection open and stuck, so the
-  // connection is closed instead. On HTTP/2 only this request's stream goes, not the shared connection.
+  // connection is closed instead.
   const close = (): void => {
-    if (incoming.httpVersionMajor >= 2) incoming.destroy();
-    else incoming.socket.destroy();
+    incoming.socket.destroy();
   };
   if (body.locked) {
     close();
@@ -208,6 +228,21 @@ async function discardBody(request: Request, incoming: IncomingMessage): Promise
     // The client went away, which settles it as well.
   }
   if (!incoming.complete) close();
+}
+
+/**
+ * On HTTP/2 a stream stays open, and its response unfinished, until the client has sent its
+ * whole request. When the response is complete and the request is not, the stream is closed
+ * with "no error", which tells the client to stop sending and frees the stream.
+ */
+function closeWhenAnswered(incoming: IncomingMessage, outgoing: ServerResponse): void {
+  const { stream } = outgoing as {
+    stream?: { once(event: 'finish', listener: () => void): void; close(code?: number): void };
+  };
+  if (incoming.httpVersionMajor < 2 || !stream) return;
+  stream.once('finish', () => {
+    if (!incoming.complete) stream.close(0);
+  });
 }
 
 /** The origin of a configured public URL, which must be an http(s) origin and nothing more. */
@@ -274,6 +309,7 @@ export function createListener<E>(
         outgoing.end(unsupported ? 'Method Not Allowed' : 'Bad Request');
         return;
       }
+      closeWhenAnswered(incoming, outgoing);
       try {
         const response = await handler(request, options.env, ctx);
         await sendResponse(response, outgoing);

@@ -75,7 +75,10 @@ export function parseRange(
 }
 
 /** A 304 carrying the validators and any caching headers the full response would have had. */
-export function notModified(validators: Validators, headers?: HeadersInit): Response {
+export function notModified(
+  validators: Validators,
+  headers?: ConstructorParameters<typeof Headers>[0],
+): Response {
   const out = new Headers(headers);
   if (validators.etag !== undefined) out.set('etag', validators.etag);
   if (validators.lastModified !== undefined) {

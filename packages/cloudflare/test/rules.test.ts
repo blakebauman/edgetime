@@ -62,3 +62,18 @@ test('an oversized Siteverify response is not read to the end', async () => {
   assert.deepEqual([result.success, !result.success && result.reason], [false, 'unavailable']);
   assert.ok(pulled < 20, String(pulled));
 });
+
+test('cache keys that are dot segments stay distinct', async () => {
+  const seen: string[] = [];
+  const cache: ResponseCache = {
+    match: async (key) => {
+      // Normalised the way the Cache API would.
+      seen.push(new URL(key).href);
+      return undefined;
+    },
+    put: async () => {},
+  };
+  await cached({ cache, key: '.', ttl: 60 }, async () => 1);
+  await cached({ cache, key: '..', ttl: 60 }, async () => 1);
+  assert.notEqual(seen[0], seen[1]);
+});
