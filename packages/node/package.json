@@ -1,6 +1,12 @@
 {
   "name": "@edgetime/node",
   "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "directory": "packages/node"
+  },
   "description": "Runs a Fetch API handler on Node's HTTP server.",
   "type": "module",
   "sideEffects": false,

@@ -1,6 +1,12 @@
 {
   "name": "@edgetime/router",
   "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "directory": "packages/router"
+  },
   "description": "Zero-dependency request router and middleware pipeline for any Fetch-API runtime.",
   "type": "module",
   "sideEffects": false,

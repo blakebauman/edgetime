@@ -1,6 +1,12 @@
 {
   "name": "@edgetime/cloudflare",
   "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "directory": "packages/cloudflare"
+  },
   "description": "Adapters and patterns for Cloudflare: queue consumers, Cache API read-through, Turnstile, Access tokens and a strict Durable Object rate limiter.",
   "type": "module",
   "sideEffects": false,
