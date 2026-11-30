@@ -82,3 +82,19 @@ test('async reporters and a failing waitUntil do not change the outcome', async 
     assert.deepEqual([done, failures], [['primary'], 1]);
   });
 });
+
+test('a timer that fails does not replace the failure being retried', async () => {
+  await assert.rejects(
+    retry(
+      async () => {
+        throw new Error('original');
+      },
+      {
+        sleep: async () => {
+          throw new Error('sleep broke');
+        },
+      },
+    ),
+    /original/,
+  );
+});

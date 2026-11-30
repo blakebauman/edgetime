@@ -73,3 +73,34 @@ test('an extension or mount that fails leaves the router as it was', async () =>
   app.extend((router) => router.get('/late', ok));
   assert.equal((await app.fetch(new Request('http://x/late'))).status, 200);
 });
+
+test('a refused async extension cannot register after its first await', async () => {
+  const app = new Router().get('/home', ok);
+  const late = (async (router: Router) => {
+    router.get('/early', ok);
+    await Promise.resolve();
+    router.get('/late', ok);
+  }) as never;
+  assert.throws(() => app.extend(late), /synchronously/);
+  assert.throws(() => app.get('/meanwhile', ok), /refused/);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (const path of ['/early', '/late', '/meanwhile']) {
+    assert.equal((await app.fetch(new Request(`http://x${path}`))).status, 404, path);
+  }
+  app.get('/after', ok);
+  assert.equal((await app.fetch(new Request('http://x/after'))).status, 200);
+});
+
+test('an extension is checked against what the application provides', () => {
+  type App = { env: { NAME: string }; vars: { requestId: string; user: string } };
+  const narrow: Extension<{ vars: { requestId: string } }> = () => {};
+  const needsEnv: Extension<{ env: { NAME: string } }> = () => {};
+  const wider: Extension<{ env: { STRIPE: string }; vars: { tenant: string } }> = () => {};
+  const app = new Router<App>();
+  app.extend(narrow).extend(needsEnv);
+  app.extend((router) => router.get('/inline', (c) => c.text(c.env.NAME + c.get('user'))));
+  // @ts-expect-error the application has neither `env.STRIPE` nor the `tenant` var.
+  app.extend(wider);
+  // @ts-expect-error an application with no declared vars cannot satisfy it either.
+  new Router().extend(narrow);
+});

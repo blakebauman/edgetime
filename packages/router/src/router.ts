@@ -7,6 +7,7 @@ import type {
   ExecutionContextLike,
   Middleware,
   PathParams,
+  VarsOf,
 } from './types.ts';
 
 /** Raised by the router itself for unmatched paths (404) and unmatched methods (405). */
@@ -244,6 +245,16 @@ function pick(endpoint: Endpoint, method: string): Route | undefined {
 export type Extension<T extends AppTypes = AppTypes> = (router: Router<T>) => void;
 
 /**
+ * `unknown` when an application of type `T` has the `env` and `vars` an extension written for `X`
+ * asks for, and `never` otherwise, which makes the extension unassignable.
+ */
+type Fits<T extends AppTypes, X extends AppTypes> = [EnvOf<T>] extends [EnvOf<X>]
+  ? [VarsOf<T>] extends [VarsOf<X>]
+    ? unknown
+    : never
+  : never;
+
+/**
  * A request router with a middleware pipeline. It depends only on the Fetch API, so the same
  * instance serves any runtime that has one.
  *
@@ -257,6 +268,8 @@ export class Router<T extends AppTypes = AppTypes> {
   #middleware: Scoped[] = [];
   #routes: Registered[] = [];
   #onError: ErrorHandler<T> | undefined;
+  /** Async extensions that were refused and have not finished yet. */
+  #closed = 0;
 
   /**
    * Handles a request. It is bound, so `export default { fetch: router.fetch }` and
@@ -302,6 +315,7 @@ export class Router<T extends AppTypes = AppTypes> {
   }
 
   on<P extends string>(method: string, path: P, ...handlers: Middleware<T, PathParams<P>>[]): this {
+    this.#assertOpen();
     if (handlers.length === 0) throw new TypeError(`Route ${method} ${path} has no handler`);
     if (typeof method !== 'string' || !METHOD.test(method)) {
       throw new TypeError(`Invalid HTTP method: ${String(method)}`);
@@ -320,6 +334,7 @@ export class Router<T extends AppTypes = AppTypes> {
   use(prefix: string, ...middleware: Middleware<T>[]): this;
   use(first: string | Middleware<T>, ...rest: Middleware<T>[]): this {
     const prefix = typeof first === 'string' ? normalizePrefix(first) : '';
+    this.#assertOpen();
     const fns = typeof first === 'string' ? rest : [first, ...rest];
     assertHandlers('Middleware', fns);
     for (const fn of fns) this.#middleware.push({ prefix, fn: fn as Middleware<never, never> });
@@ -331,6 +346,7 @@ export class Router<T extends AppTypes = AppTypes> {
    * scoped to the prefix; its error handler is not carried over.
    */
   mount<C extends AppTypes>(prefix: string, child: Router<C>): this {
+    this.#assertOpen();
     if (!(child instanceof Router)) throw new TypeError('mount() takes a Router');
     if ((child as unknown) === this) throw new TypeError('A router cannot be mounted on itself');
     const base = normalizePrefix(prefix);
@@ -349,20 +365,35 @@ export class Router<T extends AppTypes = AppTypes> {
    * Installs extensions in order. An extension registers synchronously; one that returns a
    * promise is refused, because routes added after the first request would be a race.
    */
-  extend(...extensions: Extension<T>[]): this {
+  extend<X extends AppTypes = T>(...extensions: (Extension<X> & Fits<T, X>)[]): this {
+    this.#assertOpen();
     assertHandlers('An extension', extensions);
     for (const extension of extensions) {
       this.#atomic(() => {
-        const result: unknown = extension(this);
+        const result: unknown = (extension as unknown as Extension<T>)(this);
         // Returning the router, as `(router) => router.get(...)` does, is as good as nothing.
         if (result !== undefined && result !== this) {
-          // A late failure must not surface as an unhandled rejection on top of this one.
-          if (result instanceof Promise) result.catch(() => {});
+          if (typeof (result as { then?: unknown } | null)?.then === 'function') {
+            // The extension is still running. Until it finishes, registration is refused, so
+            // what it does after its first `await` cannot add routes behind the rollback. Its
+            // own failure, including that refusal, must not become an unhandled rejection.
+            this.#closed++;
+            const reopen = (): void => {
+              this.#closed--;
+            };
+            Promise.resolve(result).then(reopen, reopen);
+          }
           throw new TypeError('An extension must register synchronously and return nothing');
         }
       });
     }
     return this;
+  }
+
+  #assertOpen(): void {
+    if (this.#closed > 0) {
+      throw new TypeError('Registration is refused while a rejected async extension is running');
+    }
   }
 
   /**
@@ -394,6 +425,8 @@ export class Router<T extends AppTypes = AppTypes> {
    * response still passes through the middleware outside the point of failure.
    */
   onError(handler: ErrorHandler<T>): this {
+    this.#assertOpen();
+    if (typeof handler !== 'function') throw new TypeError('The error handler must be a function');
     this.#onError = handler;
     return this;
   }

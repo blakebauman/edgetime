@@ -120,7 +120,12 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
       throw new RangeError(`Rate limit ${name} must be a positive number`);
     }
   }
-  const now = options.now ?? Date.now;
+  const clock = options.now ?? Date.now;
+  // A clock that returns something other than a time would open a window that never ends.
+  const now = (): number => {
+    const time = clock();
+    return Number.isFinite(time) ? time : Date.now();
+  };
   const windowMs = options.period * 1000;
   const windows = new Map<string, { start: number; count: number }>();
   let lastSweep = now();

@@ -19,7 +19,7 @@ Workers, Node, Deno and Bun. Each package solves one problem and can be used wit
 | [`@edgetime/node`](packages/node) | Serves a fetch handler on Node's HTTP server | none (Node only) |
 
 Each package has its own README with the full API. `pnpm size` prints the bundled size of every
-entry point. The router is under 4 kB gzipped; a Worker using every package, jose included, is
+entry point. The router is about 4 kB gzipped; a Worker using every package, jose included, is
 about 17 kB gzipped.
 
 ## Example
