@@ -65,6 +65,27 @@ const failed = (reason: TurnstileFailure, errorCodes: readonly string[] = []): T
   errorCodes,
 });
 
+/** A Siteverify answer is a few hundred bytes; anything far larger did not come from it. */
+const MAX_RESPONSE_BYTES = 64 * 1024;
+
+/** Reads a response body as text, giving up once it passes {@link MAX_RESPONSE_BYTES}. */
+async function boundedText(response: Response): Promise<string> {
+  if (response.body === null) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  for (let size = 0; ; ) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > MAX_RESPONSE_BYTES) {
+      reader.cancel().catch(() => {});
+      throw new RangeError('Siteverify response is too large');
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 /**
  * Verifies a Turnstile token with Siteverify. It never throws and fails closed: every outcome
  * other than a confirmed token, issued for the expected host name and action, is a failure with
@@ -96,7 +117,7 @@ export async function verifyTurnstile(options: TurnstileOptions): Promise<Turnst
       redirect: 'manual',
       signal: AbortSignal.timeout(timeout),
     });
-    result = (await response.json()) as SiteverifyResponse;
+    result = JSON.parse(await boundedText(response)) as SiteverifyResponse;
     if (typeof result !== 'object' || result === null) return failed('unavailable');
     // Success is only ever reported with a 2xx; anything else did not come from Siteverify.
     if (result.success === true && !response.ok) return failed('unavailable');

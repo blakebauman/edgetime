@@ -137,8 +137,11 @@ const app = new Router<App>().extend(health());
   again, including an error handler it set. `mount()` behaves the same way.
 - An extension may call `onError()`. The last handler set wins, so set the application's own
   after `extend()`.
-- TypeScript does not reject an extension that needs more `env` or `vars` than the application
-  declares. Provide what it documents.
+- An extension that needs `env` or `vars` the application does not declare is a type error.
+  Extensions typed differently go in separate `extend()` calls, so each is checked on its own.
+  Middleware passed to `use()` is not checked this way; provide what it documents.
+- An async extension is refused, and until it finishes the router refuses all registration, so
+  nothing it does after an `await` is added.
 - Use `mount()` instead when the feature is a router of its own under a prefix.
 
 ## Other exports

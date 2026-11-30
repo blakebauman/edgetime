@@ -142,7 +142,17 @@ export async function retry<T>(
         ms = jittered(attempt);
       }
       if (!(ms > 0) || !Number.isFinite(ms)) ms = 0;
-      await (options.sleep ? options.sleep(ms) : wait(ms, options.signal));
+      if (options.sleep) {
+        try {
+          await options.sleep(ms);
+        } catch {
+          // A timer that fails must not replace the failure being retried; an abort still wins.
+          options.signal?.throwIfAborted();
+          throw error;
+        }
+      } else {
+        await wait(ms, options.signal);
+      }
     }
   }
 }

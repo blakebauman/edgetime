@@ -43,3 +43,22 @@ test('Turnstile compares host names without regard to case and survives a bad ti
   });
   assert.equal(result.success, true);
 });
+
+test('an oversized Siteverify response is not read to the end', async () => {
+  let pulled = 0;
+  const result = await verifyTurnstile({
+    secret: 's',
+    token: 't',
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            pulled++;
+            controller.enqueue(new Uint8Array(16 * 1024).fill(32));
+          },
+        }),
+      ),
+  });
+  assert.deepEqual([result.success, !result.success && result.reason], [false, 'unavailable']);
+  assert.ok(pulled < 20, String(pulled));
+});

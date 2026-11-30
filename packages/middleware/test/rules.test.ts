@@ -96,3 +96,17 @@ test('a failing generator or async logger does not fail the request', async () =
   const odd = new Router().use(requestId({ generate: () => 'a\nb' })).get('/', (c) => c.text('ok'));
   assert.equal((await odd.fetch(new Request('http://x/'))).status, 200);
 });
+
+test('a clock that returns no time does not lock a key out', async () => {
+  let broken = true;
+  const limiter = memoryRateLimiter({
+    limit: 1,
+    period: 0.02,
+    now: () => (broken ? Number.NaN : Date.now()),
+  });
+  assert.equal((await limiter.limit({ key: 'k' })).success, true);
+  assert.equal((await limiter.limit({ key: 'k' })).success, false);
+  broken = false;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal((await limiter.limit({ key: 'k' })).success, true);
+});
