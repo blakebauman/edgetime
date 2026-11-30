@@ -1,6 +1,12 @@
 {
   "name": "@edgetime/auth",
   "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "directory": "packages/auth"
+  },
   "description": "Sealed tokens, bearer and scope helpers on WebCrypto, plus JWT verification and encrypted sessions on jose.",
   "type": "module",
   "sideEffects": false,

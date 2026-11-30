@@ -1,6 +1,12 @@
 {
   "name": "@edgetime/config",
   "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "directory": "packages/config"
+  },
   "description": "Zero-dependency readers for text configuration: strict boolean flags and required variables.",
   "type": "module",
   "sideEffects": false,

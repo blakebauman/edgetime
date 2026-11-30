@@ -1,5 +1,6 @@
 {
   "name": "edgetime-workspace",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.5",
