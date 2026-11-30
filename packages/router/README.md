@@ -95,7 +95,7 @@ factory, or calls `c.set()` before the handler runs.
 ```ts
 import { compose, provide, Router } from '@edgetime/router';
 
-type App = { env: Env; vars: { db: Database; mailer: Mailer } };
+type App = { env: Env; vars: { db: Database; mailer: Mailer; auth: AuthInfo } };
 
 const services = provide<App>({
   db: (c) => connect(c.env.DATABASE_URL),

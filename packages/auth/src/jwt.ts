@@ -1,6 +1,7 @@
 import { HttpError } from '@edgetime/http';
 import type { AppTypes, Context, Middleware } from '@edgetime/router';
 import {
+  type CryptoKey,
   createRemoteJWKSet,
   errors,
   type JWK,

@@ -13,6 +13,16 @@ function assertPositive(name: string, value: number): void {
   }
 }
 
+/** A year. Longer windows are a mistake, and alarms cannot be set arbitrarily far ahead. */
+const MAX_PERIOD_SECONDS = 366 * 24 * 60 * 60;
+
+/** A window shorter than a millisecond never limits, and an endless one never reopens. */
+function assertPeriod(seconds: number): void {
+  if (!(seconds >= 0.001) || !(seconds <= MAX_PERIOD_SECONDS)) {
+    throw new RangeError('Rate limit period must be from 0.001 seconds to 366 days');
+  }
+}
+
 export interface LimitResult {
   success: boolean;
   /** Requests left in the current window. */
@@ -35,20 +45,23 @@ export class RateLimiterObject extends DurableObject {
   hit(limit: number, periodSeconds: number, delta = 1): LimitResult {
     // An invalid period would make a window that never ends and lock the key out for good.
     assertPositive('limit', limit);
-    assertPositive('period', periodSeconds);
+    assertPeriod(periodSeconds);
     assertPositive('delta', delta);
     const now = Date.now();
-    const periodMs = periodSeconds * 1000;
+    const periodMs = Math.ceil(periodSeconds * 1000);
     let window = this.#window ?? this.ctx.storage.kv.get<Window>('window');
     if (!window || !(now < window.end)) {
       window = { start: now, end: now + periodMs, count: 0 };
-      // Clears storage once the window is over, so idle keys cost nothing.
-      void this.ctx.storage.setAlarm(window.end);
+      // Clears storage once the window is over, so idle keys cost nothing. If the alarm cannot
+      // be set the count is still right; the storage is cleared by a later window instead.
+      this.ctx.storage.setAlarm(window.end).catch(() => {});
     }
     const success = window.count + delta <= limit;
     if (success) {
-      window.count += delta;
-      this.ctx.storage.kv.put('window', window);
+      // Written before it is remembered, so memory never counts a hit that storage refused.
+      const counted = { ...window, count: window.count + delta };
+      this.ctx.storage.kv.put('window', counted);
+      window = counted;
     }
     this.#window = window;
     return {
@@ -86,7 +99,7 @@ export function durableRateLimiter(
   options: DurableRateLimiterOptions,
 ): { limit(input: { key: string }): Promise<LimitResult> } {
   assertPositive('limit', options.limit);
-  assertPositive('period', options.period);
+  assertPeriod(options.period);
   // The settings are part of the object's name, so two limiters on one namespace keep separate
   // counts even when their keys coincide.
   const scope = `${options.limit}/${options.period}:`;

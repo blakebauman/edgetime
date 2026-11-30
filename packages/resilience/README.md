@@ -51,7 +51,7 @@ conditional entry:
 import { firstAvailable, writeAll } from '@edgetime/resilience';
 
 await writeAll([() => primary.put(key, bytes), replica && (() => replica.put(key, bytes))], {
-  onError: (error) => log.error('replica write failed', { key, error }),
+  onError: (error) => log.error('replica write failed', { object: key, error }),
 });
 
 const object = await firstAvailable([

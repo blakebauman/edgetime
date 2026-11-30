@@ -151,5 +151,11 @@ describe('example API in workerd', () => {
     expect(() => durableRateLimiter(exports.StrictLimiter, { limit: 0, period: 60 })).toThrow(
       RangeError,
     );
+    // A window with no end would never reopen, and one under a millisecond never limits.
+    for (const period of [1e306, 1e15, 1e-7]) {
+      expect(() => durableRateLimiter(exports.StrictLimiter, { limit: 1, period })).toThrow(
+        RangeError,
+      );
+    }
   });
 });
