@@ -1,0 +1,10 @@
+node_modules
+dist
+*.tsbuildinfo
+.cloudflare
+.wrangler
+.cf
+.env
+.env.*
+!.env.example
+.dev.vars

@@ -1,0 +1,37 @@
+{
+  "name": "@edgetime/auth",
+  "version": "0.1.0",
+  "description": "Sealed tokens, bearer and scope helpers on WebCrypto, plus JWT verification and encrypted sessions on jose.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./jwt": "./src/jwt.ts",
+    "./session": "./src/session.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./jwt": {
+        "types": "./dist/jwt.d.ts",
+        "default": "./dist/jwt.js"
+      },
+      "./session": {
+        "types": "./dist/session.d.ts",
+        "default": "./dist/session.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@edgetime/http": "workspace:*",
+    "@edgetime/router": "workspace:*",
+    "jose": "catalog:"
+  }
+}

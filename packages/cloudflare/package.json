@@ -1,0 +1,39 @@
+{
+  "name": "@edgetime/cloudflare",
+  "version": "0.1.0",
+  "description": "Adapters and patterns for Cloudflare: queue consumers, Cache API read-through, Turnstile, Access tokens and a strict Durable Object rate limiter.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./durable": "./src/durable.ts",
+    "./access": "./src/access.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./durable": {
+        "types": "./dist/durable.d.ts",
+        "default": "./dist/durable.js"
+      },
+      "./access": {
+        "types": "./dist/access.d.ts",
+        "default": "./dist/access.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:"
+  },
+  "dependencies": {
+    "@edgetime/auth": "workspace:*",
+    "@edgetime/resilience": "workspace:*"
+  }
+}

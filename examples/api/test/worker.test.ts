@@ -1,0 +1,155 @@
+import { evictDurableObject, runDurableObjectAlarm } from 'cloudflare:test';
+import { env, exports } from 'cloudflare:workers';
+import { durableRateLimiter } from '@edgetime/cloudflare/durable';
+import { SignJWT } from 'jose';
+import { describe, expect, it } from 'vitest';
+
+const worker = exports.default;
+
+function token(claims: Record<string, unknown>, secret = env.JWT_SECRET): Promise<string> {
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuer(env.JWT_ISSUER)
+    .setAudience(env.JWT_AUDIENCE)
+    .setExpirationTime('2m')
+    .sign(new TextEncoder().encode(secret));
+}
+
+function request(path: string, init: RequestInit & { bearer?: string } = {}): Request {
+  const headers = new Headers(init.headers);
+  if (init.bearer) headers.set('authorization', `Bearer ${init.bearer}`);
+  return new Request(`https://api.example.com${path}`, { ...init, headers });
+}
+
+describe('example API in workerd', () => {
+  it('serves health with a request ID and security headers', async () => {
+    const response = await worker.fetch(request('/health'));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'ok' });
+    expect(response.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
+  it('answers unknown routes and methods with problem details', async () => {
+    const missing = await worker.fetch(request('/nope'));
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('content-type')).toContain('application/problem+json');
+    const body = await missing.json<{ title: string; requestId: string }>();
+    expect(body.title).toBe('Not Found');
+    expect(body.requestId).toBe(missing.headers.get('x-request-id'));
+
+    const wrong = await worker.fetch(request('/health', { method: 'DELETE' }));
+    expect(wrong.status).toBe(405);
+    expect(wrong.headers.get('allow')).toBe('GET, HEAD, OPTIONS');
+  });
+
+  it('requires a valid token under /v1', async () => {
+    const anonymous = await worker.fetch(request('/v1/me'));
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get('www-authenticate')).toBe('Bearer');
+
+    const forged = await token({ sub: 'u1' }, 'another-secret-another-secret-012345');
+    expect((await worker.fetch(request('/v1/me', { bearer: forged }))).status).toBe(401);
+
+    const valid = await token({ sub: 'u1', scope: 'reports:write' });
+    const me = await worker.fetch(request('/v1/me', { bearer: valid }));
+    expect(await me.json()).toEqual({ subject: 'u1', scopes: ['reports:write'] });
+  });
+
+  it('enforces scope, validates input and creates a report', async () => {
+    const post = (bearer: string, body: unknown) =>
+      worker.fetch(
+        request('/v1/reports', {
+          method: 'POST',
+          bearer,
+          body: JSON.stringify(body),
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+    const reader = await token({ sub: 'u2', scope: 'reports:read' });
+    expect((await post(reader, { title: 'x' })).status).toBe(403);
+
+    const writer = await token({ sub: 'u2', scope: 'reports:write' });
+    const invalid = await post(writer, { title: '' });
+    expect(invalid.status).toBe(422);
+    expect((await invalid.json<{ errors: unknown[] }>()).errors).toEqual([
+      { path: 'title', message: 'Must be 1 to 200 characters' },
+    ]);
+
+    const created = await post(writer, { title: 'Quarterly' });
+    expect(created.status).toBe(201);
+    expect((await created.json<{ title: string }>()).title).toBe('Quarterly');
+  });
+
+  it('stores files in both buckets and reads from the replica when the first has no copy', async () => {
+    const bearer = await token({ sub: 'u3', scope: 'files:write' });
+    const put = await worker.fetch(
+      request('/v1/files/notes.txt', { method: 'PUT', bearer, body: 'hello' }),
+    );
+    expect(put.status).toBe(204);
+    expect(await (await env.FILES.get('files/notes.txt'))?.text()).toBe('hello');
+    await expect
+      .poll(async () => (await env.FILES_REPLICA?.get('files/notes.txt'))?.text())
+      .toBe('hello');
+
+    await env.FILES.delete('files/notes.txt');
+    const read = await worker.fetch(request('/v1/files/notes.txt', { bearer }));
+    expect(read.status).toBe(200);
+    expect(new TextDecoder().decode(await read.arrayBuffer())).toBe('hello');
+
+    expect((await worker.fetch(request('/v1/files/absent.txt', { bearer }))).status).toBe(404);
+    expect((await worker.fetch(request('/v1/files/Bad%20Name', { bearer }))).status).toBe(400);
+  });
+
+  it('counts exactly in the Durable Object limiter', async () => {
+    const limiter = exports.StrictLimiter.getByName('test-key');
+    const results = [];
+    for (let i = 0; i < 4; i++) results.push(await limiter.hit(3, 60));
+    expect(results.map((r) => r.success)).toEqual([true, true, true, false]);
+    expect(results.map((r) => r.remaining)).toEqual([2, 1, 0, 0]);
+
+    const other = await exports.StrictLimiter.getByName('other-key').hit(3, 60);
+    expect(other.success).toBe(true);
+  });
+
+  it('keeps the limiter count across eviction and clears it when the window ends', async () => {
+    const limiter = exports.StrictLimiter.getByName('window-key');
+    expect((await limiter.hit(2, 60)).remaining).toBe(1);
+
+    // The count lives in storage, not only in the instance's memory.
+    await evictDurableObject(limiter);
+    const second = await limiter.hit(2, 60);
+    expect(second).toMatchObject({ success: true, remaining: 0 });
+    expect((await limiter.hit(2, 60)).success).toBe(false);
+
+    // A request for more than the limit is refused without consuming anything.
+    const fresh = exports.StrictLimiter.getByName('delta-key');
+    expect(await fresh.hit(3, 60, 5)).toMatchObject({ success: false, remaining: 3 });
+    expect((await fresh.hit(3, 60, 3)).success).toBe(true);
+
+    // An alarm that fires while the window is still open leaves the count alone.
+    expect(await runDurableObjectAlarm(limiter)).toBe(true);
+    expect((await limiter.hit(2, 60)).success).toBe(false);
+
+    // Once a window is over, its alarm clears the key and the next request starts afresh.
+    const brief = exports.StrictLimiter.getByName('brief-key');
+    expect((await brief.hit(1, 0.05)).success).toBe(true);
+    expect((await brief.hit(1, 0.05)).success).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await runDurableObjectAlarm(brief);
+    expect(await brief.hit(1, 0.05)).toMatchObject({ success: true, remaining: 0 });
+  });
+
+  it('keeps separate counts for limiters with different settings on one namespace', async () => {
+    const loose = durableRateLimiter(exports.StrictLimiter, { limit: 100, period: 3600 });
+    const strict = durableRateLimiter(exports.StrictLimiter, { limit: 1, period: 60 });
+    for (let i = 0; i < 3; i++) await loose.limit({ key: 'shared' });
+    expect((await strict.limit({ key: 'shared' })).success).toBe(true);
+    expect((await strict.limit({ key: 'shared' })).success).toBe(false);
+    expect((await loose.limit({ key: 'shared' })).remaining).toBe(96);
+    expect(() => durableRateLimiter(exports.StrictLimiter, { limit: 0, period: 60 })).toThrow(
+      RangeError,
+    );
+  });
+});

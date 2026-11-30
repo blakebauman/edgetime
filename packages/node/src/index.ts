@@ -1,0 +1,320 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+/** The execution context handed to the handler. Failures of background work are reported. */
+export interface NodeContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+export type FetchHandler<E> = (
+  request: Request,
+  env: E,
+  ctx: NodeContext,
+) => Response | Promise<Response>;
+
+export interface ListenerOptions<E> {
+  /** Passed to the handler as its environment: configuration and the adapters it depends on. */
+  env: E;
+  /**
+   * The public origin, such as `https://api.example.com`. Set it behind a proxy that terminates
+   * TLS. Without it the origin comes from the connection and the `Host` header.
+   */
+  origin?: string;
+  /** Called when the handler throws, a response cannot be sent, or background work fails. */
+  onError?: (error: unknown) => void;
+}
+
+const HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+
+/**
+ * The path and query of a request target. A target is normally origin-form (`/path?query`). The
+ * authority of an absolute-form target is dropped, so only the `Host` header or the configured
+ * origin ever decides which host a request is for.
+ */
+function pathOfTarget(target: string): string {
+  if (target.charCodeAt(0) === 47) return target;
+  const url = new URL(target);
+  return url.pathname + url.search;
+}
+
+/**
+ * Builds a Fetch API `Request` from a Node request. The body is streamed, not buffered. Throws a
+ * `TypeError` for a request whose `Host` header or target is malformed. Pass the response object
+ * as well to have the request's `signal` abort when the client disconnects before the response
+ * is complete.
+ */
+export function toRequest(
+  incoming: IncomingMessage,
+  origin?: string,
+  outgoing?: ServerResponse,
+): Request {
+  const encrypted = (incoming.socket as { encrypted?: boolean }).encrypted === true;
+  let base = origin;
+  let host: string | undefined;
+  if (base === undefined) {
+    // On HTTP/2 the host is `:authority`, which is what a proxy in front routes on; a `host`
+    // header sent alongside it must not override it.
+    const authority = incoming.headers[':authority'];
+    host =
+      incoming.httpVersionMajor >= 2 && typeof authority === 'string'
+        ? authority
+        : (incoming.headers.host ?? 'localhost');
+    if (!HOST.test(host)) throw new TypeError('Malformed Host header');
+    if (incoming.httpVersionMajor < 2) {
+      // Two `Host` headers leave the URL and the header disagreeing about the host.
+      let hosts = 0;
+      for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
+        if (incoming.rawHeaders[i]!.toLowerCase() === 'host') hosts++;
+      }
+      if (hosts > 1) throw new TypeError('Repeated Host header');
+    }
+    base = `${encrypted ? 'https' : 'http'}://${host}`;
+  }
+  // Joined as text: resolving the target against the base would let `//other.example/` replace
+  // the host.
+  let end = base.length;
+  while (end > 0 && base.charCodeAt(end - 1) === 47) end--;
+  const url = new URL(base.slice(0, end) + pathOfTarget(incoming.url ?? '/'));
+  // The URL parser rewrites some hosts, such as `0x7f000001` to `127.0.0.1`. A host that does
+  // not survive parsing unchanged is refused, so the URL never names a host the client did not.
+  if (host !== undefined && url.hostname !== host.replace(/:\d+$/, '').toLowerCase()) {
+    throw new TypeError('Malformed Host header');
+  }
+  const headers = new Headers();
+  const raw = incoming.rawHeaders;
+  for (let i = 0; i < raw.length; i += 2) {
+    const name = raw[i]!;
+    // HTTP/2 pseudo-headers are not valid header names in the Fetch API.
+    if (name.charCodeAt(0) !== 58) headers.append(name, raw[i + 1]!);
+  }
+
+  const controller = new AbortController();
+  incoming.once('close', () => {
+    if (!incoming.complete) controller.abort();
+  });
+  // A client that goes away while the handler is still working has also given up.
+  outgoing?.once('close', () => {
+    if (!outgoing.writableFinished) controller.abort();
+  });
+
+  const method = incoming.method ?? 'GET';
+  const init: RequestInit & { duplex?: 'half' } = { method, headers, signal: controller.signal };
+  if (method !== 'GET' && method !== 'HEAD') {
+    init.body = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+    init.duplex = 'half';
+  }
+  return new Request(url, init);
+}
+
+/** Headers that describe one connection and must not be relayed; HTTP/2 rejects them outright. */
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/** The content codings Node's `fetch()` decodes before handing over the body. */
+const DECODED = new Set(['gzip', 'x-gzip', 'deflate', 'br', 'zstd']);
+
+/**
+ * Writes a Fetch API `Response` to a Node response, streaming the body with backpressure. A body
+ * that does not match its declared `Content-Length` fails the response instead of being sent.
+ */
+export async function sendResponse(response: Response, outgoing: ServerResponse): Promise<void> {
+  outgoing.statusCode = response.status;
+  // HTTP/2 has no reason phrase.
+  if (response.statusText && outgoing.req.httpVersionMajor < 2) {
+    outgoing.statusMessage = response.statusText;
+  }
+  const cookies = response.headers.getSetCookie();
+  // A response that came from `fetch()` has a decoded body but still carries the upstream
+  // `Content-Encoding` and `Content-Length`, which no longer describe it.
+  const coding = response.headers.get('content-encoding')?.trim().toLowerCase();
+  const decoded =
+    response.url !== '' && response.body !== null && coding !== undefined && DECODED.has(coding);
+  for (const [name, value] of response.headers) {
+    if (name === 'set-cookie' || HOP_BY_HOP.has(name)) continue;
+    if (decoded && (name === 'content-encoding' || name === 'content-length')) continue;
+    outgoing.setHeader(name, value);
+  }
+  if (cookies.length > 0) outgoing.setHeader('set-cookie', cookies);
+
+  if (!response.body) {
+    outgoing.end();
+    return;
+  }
+  if (outgoing.req.method === 'HEAD') {
+    // A HEAD response has no body; release whatever was producing one.
+    response.body.cancel().catch(() => {});
+    outgoing.end();
+    return;
+  }
+  const source = Readable.fromWeb(response.body as never);
+  const declared = outgoing.getHeader('content-length');
+  if (declared === undefined) {
+    await pipeline(source, outgoing);
+    return;
+  }
+  // A body longer than its declared length would be read by the peer as a second response, and
+  // a shorter one would leave it waiting, so the bytes are counted on their way out.
+  const length = Number(declared);
+  await pipeline(
+    source,
+    async function* (chunks: AsyncIterable<Uint8Array>) {
+      let sent = 0;
+      for await (const chunk of chunks) {
+        sent += chunk.byteLength;
+        if (sent > length) throw new Error('Response body is longer than its Content-Length');
+        yield chunk;
+      }
+      if (sent !== length) throw new Error('Response body is shorter than its Content-Length');
+    },
+    outgoing,
+  );
+}
+
+/** How much of an unread request body is read and thrown away to keep a connection usable. */
+const MAX_DISCARD = 1024 * 1024;
+
+/**
+ * Deals with a request body the handler did not read to the end. Left alone, the rest of it
+ * blocks the next request on the same connection. Up to {@link MAX_DISCARD} bytes are read and
+ * dropped; beyond that the connection is closed.
+ */
+async function discardBody(request: Request, incoming: IncomingMessage): Promise<void> {
+  const body = request.body;
+  if (body === null || incoming.complete || incoming.destroyed) return;
+  // Cancelling the body would stop the reading but leave the connection open and stuck, so the
+  // connection is closed instead. On HTTP/2 only this request's stream goes, not the shared connection.
+  const close = (): void => {
+    if (incoming.httpVersionMajor >= 2) incoming.destroy();
+    else incoming.socket.destroy();
+  };
+  if (body.locked) {
+    close();
+    return;
+  }
+  const reader = body.getReader();
+  try {
+    for (let seen = 0; seen <= MAX_DISCARD; ) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      seen += value.byteLength;
+    }
+  } catch {
+    // The client went away, which settles it as well.
+  }
+  if (!incoming.complete) close();
+}
+
+/** The origin of a configured public URL, which must be an http(s) origin and nothing more. */
+function publicOrigin(origin: string): string {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    throw new TypeError(`origin must be a URL such as https://api.example.com: ${origin}`);
+  }
+  const plain = url.pathname === '/' && url.search === '' && url.hash === '';
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !plain || url.username !== '') {
+    throw new TypeError(`origin must be an http(s) origin without a path: ${origin}`);
+  }
+  return url.origin;
+}
+
+/**
+ * Adapts a fetch handler, such as `router.fetch`, to Node's `(request, response)` listener, for
+ * `node:http`, `node:https` and the HTTP/2 compatibility API. A handler that throws is answered
+ * with a plain 500.
+ */
+export function createListener<E>(
+  handler: FetchHandler<E>,
+  options: ListenerOptions<E>,
+): (incoming: IncomingMessage, outgoing: ServerResponse) => void {
+  if (typeof handler !== 'function') throw new TypeError('The handler must be a function');
+  if (options.onError !== undefined && typeof options.onError !== 'function') {
+    throw new TypeError('onError must be a function');
+  }
+  // A failing reporter must not take the server down, whether it throws or, being async,
+  // rejects: an unhandled rejection ends a Node process.
+  const report = (error: unknown): void => {
+    try {
+      const result: unknown = options.onError?.(error);
+      if (typeof (result as { then?: unknown } | undefined)?.then === 'function') {
+        Promise.resolve(result).catch(() => {});
+      }
+    } catch {
+      // Nothing more useful can be done with it.
+    }
+  };
+  const ctx: NodeContext = {
+    waitUntil(promise) {
+      Promise.resolve(promise).catch(report);
+    },
+  };
+
+  const origin = options.origin === undefined ? undefined : publicOrigin(options.origin);
+
+  return (incoming, outgoing) => {
+    void (async () => {
+      let request: Request;
+      try {
+        request = toRequest(incoming, origin, outgoing);
+      } catch {
+        // The Fetch API has no request for these methods; that is not the client's syntax error.
+        const unsupported = incoming.method === 'TRACE' || incoming.method === 'TRACK';
+        outgoing.writeHead(unsupported ? 405 : 400, {
+          'content-type': 'text/plain; charset=utf-8',
+          // `Connection` is not a valid header in HTTP/2.
+          ...(incoming.httpVersionMajor < 2 ? { connection: 'close' } : {}),
+        });
+        outgoing.end(unsupported ? 'Method Not Allowed' : 'Bad Request');
+        return;
+      }
+      try {
+        const response = await handler(request, options.env, ctx);
+        await sendResponse(response, outgoing);
+        await discardBody(request, incoming);
+      } catch (error) {
+        // A client that disconnects is not a fault worth reporting.
+        const gone =
+          (error as { code?: string } | null)?.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+          request.signal.aborted;
+        if (!gone) report(error);
+        if (outgoing.headersSent || outgoing.destroyed) {
+          outgoing.destroy();
+        } else {
+          // Headers already set for the failed response must not ride on the error.
+          for (const name of outgoing.getHeaderNames()) outgoing.removeHeader(name);
+          outgoing.writeHead(500, {
+            'content-type': 'text/plain; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          outgoing.end('Internal Server Error');
+        }
+      }
+    })();
+  };
+}
+
+export interface ServeOptions<E> extends ListenerOptions<E> {
+  /** Defaults to 3000. Use 0 for any free port. */
+  port?: number;
+  /** Defaults to all interfaces. */
+  hostname?: string;
+}
+
+/** Starts an HTTP server for a fetch handler and resolves once it is listening. */
+export function serve<E>(handler: FetchHandler<E>, options: ServeOptions<E>): Promise<Server> {
+  const server = createServer(createListener(handler, options));
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port ?? 3000, options.hostname, () => {
+      server.off('error', reject);
+      resolve(server);
+    });
+  });
+}

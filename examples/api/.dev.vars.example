@@ -1,0 +1,2 @@
+# Copy to .dev.vars for `cf dev`. Any value of 32 or more characters works locally.
+JWT_SECRET=replace-with-at-least-32-characters

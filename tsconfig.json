@@ -1,0 +1,32 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/router"
+    },
+    {
+      "path": "packages/http"
+    },
+    {
+      "path": "packages/log"
+    },
+    {
+      "path": "packages/config"
+    },
+    {
+      "path": "packages/resilience"
+    },
+    {
+      "path": "packages/middleware"
+    },
+    {
+      "path": "packages/auth"
+    },
+    {
+      "path": "packages/cloudflare"
+    },
+    {
+      "path": "packages/node"
+    }
+  ]
+}

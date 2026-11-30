@@ -1,0 +1,325 @@
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export type LogFields = Record<string, unknown>;
+
+export interface LogRecord extends LogFields {
+  level: LogLevel;
+  message: string;
+  time: string;
+}
+
+export interface Logger {
+  debug(message: string, fields?: LogFields): void;
+  info(message: string, fields?: LogFields): void;
+  warn(message: string, fields?: LogFields): void;
+  error(message: string, fields?: LogFields): void;
+  /** A logger that adds `fields` to every record. Bind request-scoped values this way. */
+  child(fields: LogFields): Logger;
+}
+
+export interface LoggerOptions {
+  /** Records below this level are dropped. Defaults to `info`. */
+  level?: LogLevel;
+  /** Fields added to every record, such as service and version. */
+  base?: LogFields;
+  /**
+   * Words that mark a field as sensitive. A field whose name contains one has its value replaced
+   * with `[redacted]`, at any depth. Matching ignores case and punctuation, so `token` also covers
+   * `access_token` and `refreshToken`. A word written with a leading `=` matches only a field of
+   * exactly that name, for short words such as `=key`. Defaults to {@link DEFAULT_REDACT}.
+   */
+  redact?: readonly string[];
+  /** Where records go. Defaults to one JSON line on the matching `console` method. */
+  sink?: (record: LogRecord) => void;
+}
+
+export const DEFAULT_REDACT: readonly string[] = [
+  'authorization',
+  'cookie',
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'apikey',
+  'privatekey',
+  'credential',
+  'jwt',
+  'session',
+  'signature',
+  'passphrase',
+  'pwd',
+  'bearer',
+  'accesskey',
+  '=auth',
+  '=xauth',
+  '=key',
+  '=pass',
+  '=otp',
+  '=pin',
+  '=sig',
+  '=dsn',
+];
+
+/** The words to look for inside a name, and the names to match whole. */
+interface Redaction {
+  readonly contains: readonly string[];
+  readonly exact: ReadonlySet<string>;
+}
+
+const normalizeName = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+const WEIGHT: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
+const MAX_DEPTH = 6;
+const MAX_ITEMS = 100;
+const MAX_VALUES = 2000;
+const MAX_STRING = 8192;
+const MAX_KEYS = 200;
+/** Characters of content in one record, across all strings, names and other values. */
+const MAX_CHARS = 64_000;
+const LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
+
+/** Flattens an error into plain data, following `cause` chains. */
+export function serializeError(error: unknown, depth = 0): unknown {
+  if (!(error instanceof Error)) return error;
+  const out: LogFields = { name: error.name, message: error.message };
+  if (error.stack !== undefined) out.stack = error.stack;
+  const status = (error as { status?: unknown }).status;
+  if (typeof status === 'number') out.status = status;
+  if (error.cause !== undefined && depth < MAX_DEPTH) {
+    out.cause = serializeError(error.cause, depth + 1);
+  }
+  return out;
+}
+
+interface Budget {
+  /** Values still allowed in this record. */
+  left: number;
+  /** Characters still allowed in this record. */
+  chars: number;
+  /** Objects on the path from the root to the value being visited. */
+  readonly path: WeakSet<object>;
+}
+
+const MAX_KEY = 256;
+
+function isSensitive(name: string, redact: Redaction): boolean {
+  const normalized = normalizeName(name);
+  return redact.exact.has(normalized) || redact.contains.some((word) => normalized.includes(word));
+}
+
+function clip(value: string, budget: Budget): string {
+  const max = Math.min(MAX_STRING, Math.max(budget.chars, 0));
+  budget.chars -= Math.min(value.length, max);
+  return value.length > max ? `${value.slice(0, max)}[truncated]` : value;
+}
+
+/** A URL without the parts that carry credentials: user, password, query and fragment. */
+function safeUrl(url: URL): string {
+  const copy = new URL(url.href);
+  copy.username = '';
+  copy.password = '';
+  copy.search = '';
+  copy.hash = '';
+  return copy.href;
+}
+
+/**
+ * Copies a value into plain JSON data. It is bounded in depth, in total size and against cycles,
+ * and a value that cannot be read costs only itself, never the record.
+ */
+function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budget): unknown {
+  if (typeof value === 'string') return clip(value, budget);
+  if (typeof value === 'function' || typeof value === 'symbol') return undefined;
+  if (typeof value === 'bigint') return clip(value.toString(), budget);
+  if (value === null || typeof value !== 'object') {
+    budget.chars -= 8;
+    return value;
+  }
+  if (--budget.left < 0) return '[truncated]';
+  if (budget.path.has(value)) return '[circular]';
+  // Entries of a Map or Set beyond what a record keeps; they are counted, not copied.
+  let extra = 0;
+  try {
+    if (value instanceof Error) value = serializeError(value);
+    else if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? '[invalid date]' : value.toISOString();
+    } else if (value instanceof URL) return clip(safeUrl(value), budget);
+    else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+      return `[${value.byteLength} bytes]`;
+    } else if (value instanceof Set) {
+      extra = Math.max(value.size - MAX_ITEMS, 0);
+      value = take(value, MAX_ITEMS);
+    } else if (value instanceof Map) {
+      extra = Math.max(value.size - MAX_KEYS, 0);
+      value = Object.fromEntries(take(value, MAX_KEYS) as [unknown, unknown][]);
+    } else if (typeof Headers === 'function' && value instanceof Headers) {
+      value = Object.fromEntries(value);
+    }
+  } catch {
+    return '[unreadable]';
+  }
+  if (depth >= MAX_DEPTH) return '[truncated]';
+
+  const source = value as object;
+  budget.path.add(source);
+  try {
+    if (Array.isArray(source)) {
+      // A `[name, value]` pair, the shape of a header list entry, is redacted like a field.
+      if (source.length === 2 && typeof source[0] === 'string' && isSensitive(source[0], redact)) {
+        return [clip(source[0], budget), '[redacted]'];
+      }
+      const items: unknown[] = [];
+      let left = extra;
+      for (let i = 0; i < source.length; i++) {
+        if (i >= MAX_ITEMS || budget.chars <= 0 || budget.left <= 0) {
+          left += source.length - i;
+          break;
+        }
+        items.push(sanitize(source[i], redact, depth + 1, budget));
+      }
+      if (left > 0) items.push(`[${left} more]`);
+      return items;
+    }
+    const out: LogFields = {};
+    let keys: string[];
+    try {
+      keys = Object.keys(source);
+    } catch {
+      return '[unreadable]';
+    }
+    // A `{ name, value }` entry, another common shape for a header, is redacted by its name.
+    let named = false;
+    try {
+      const { name } = source as { name?: unknown };
+      named = typeof name === 'string' && isSensitive(name, redact);
+    } catch {
+      // An unreadable `name` is reported with the other fields below.
+    }
+    let left = extra;
+    for (let i = 0; i < keys.length; i++) {
+      const full = keys[i]!;
+      if (i >= MAX_KEYS || budget.chars <= 0 || budget.left <= 0) {
+        left += keys.length - i;
+        break;
+      }
+      // A name is data too when the object came from parsed input.
+      const key = full.length > MAX_KEY ? `${full.slice(0, MAX_KEY)}[truncated]` : full;
+      budget.chars -= key.length;
+      if (isSensitive(key, redact) || (named && key === 'value')) {
+        out[key] = '[redacted]';
+        continue;
+      }
+      let item: unknown;
+      try {
+        item = (source as Record<string, unknown>)[full];
+      } catch {
+        out[key] = '[unreadable]';
+        continue;
+      }
+      out[key] = sanitize(item, redact, depth + 1, budget);
+    }
+    if (left > 0) out['[truncated]'] = `${left} more`;
+    return out;
+  } finally {
+    budget.path.delete(source);
+  }
+}
+
+/** The first `count` values of an iterable, without walking the rest. */
+function take<V>(source: Iterable<V>, count: number): V[] {
+  const taken: V[] = [];
+  for (const value of source) {
+    if (taken.length >= count) break;
+    taken.push(value);
+  }
+  return taken;
+}
+
+function consoleSink(record: LogRecord): void {
+  let line: string;
+  try {
+    line = JSON.stringify(record);
+  } catch {
+    line = JSON.stringify({
+      level: record.level,
+      message: record.message,
+      time: record.time,
+      logError: 'record was not serializable',
+    });
+  }
+  console[record.level](line);
+}
+
+/**
+ * Creates a logger that writes one JSON object per record. It holds no request state: derive a
+ * per-request logger with `child()` rather than mutating a shared one.
+ */
+export function createLogger(options: LoggerOptions = {}): Logger {
+  // A level usually comes from configuration, where `INFO` is as likely as `info`.
+  const level = String(options.level ?? 'info').toLowerCase() as LogLevel;
+  if (!LEVELS.includes(level)) {
+    throw new TypeError(`Log level must be one of ${LEVELS.join(', ')}: ${options.level}`);
+  }
+  const threshold = WEIGHT[level];
+  const sink = options.sink ?? consoleSink;
+  if (typeof sink !== 'function') throw new TypeError('Log sink must be a function');
+  // A sink that sends records elsewhere is async; its rejection must not become unhandled.
+  const emit = (record: LogRecord): void => {
+    const result: unknown = sink(record);
+    if (typeof (result as { then?: unknown } | undefined)?.then === 'function') {
+      Promise.resolve(result).catch(() => {});
+    }
+  };
+  const words = options.redact ?? DEFAULT_REDACT;
+  const redact: Redaction = {
+    contains: words
+      .filter((word) => !word.startsWith('='))
+      .map(normalizeName)
+      .filter(Boolean),
+    exact: new Set(
+      words
+        .filter((word) => word.startsWith('='))
+        .map(normalizeName)
+        .filter(Boolean),
+    ),
+  };
+
+  const build = (bound: LogFields): Logger => {
+    const write = (level: LogLevel, text: string, fields?: LogFields): void => {
+      if (WEIGHT[level] < threshold) return;
+      const time = new Date().toISOString();
+      let message: string;
+      try {
+        const raw = String(text);
+        message = raw.length > MAX_STRING ? `${raw.slice(0, MAX_STRING)}[truncated]` : raw;
+      } catch {
+        message = '[unreadable]';
+      }
+      // Logging must never be the reason a request fails.
+      try {
+        const budget: Budget = { left: MAX_VALUES, chars: MAX_CHARS, path: new WeakSet() };
+        // Sanitized separately and merged after, so one unreadable field costs only itself.
+        const safe = {
+          ...(sanitize(bound, redact, 0, budget) as LogFields),
+          ...(fields ? (sanitize(fields, redact, 0, budget) as LogFields) : undefined),
+        };
+        emit({ ...safe, level, message, time });
+      } catch {
+        try {
+          emit({ level, message, time, logError: 'record could not be written' });
+        } catch {
+          // The sink itself is failing; there is nowhere left to report it.
+        }
+      }
+    };
+    return {
+      debug: (message, fields) => write('debug', message, fields),
+      info: (message, fields) => write('info', message, fields),
+      warn: (message, fields) => write('warn', message, fields),
+      error: (message, fields) => write('error', message, fields),
+      child: (fields) => build({ ...bound, ...fields }),
+    };
+  };
+
+  return build(options.base ?? {});
+}

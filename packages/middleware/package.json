@@ -1,0 +1,26 @@
+{
+  "name": "@edgetime/middleware",
+  "version": "0.1.0",
+  "description": "Request ID, access log, CORS, security headers, origin checks and rate limiting for @edgetime/router.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@edgetime/http": "workspace:*",
+    "@edgetime/router": "workspace:*"
+  }
+}

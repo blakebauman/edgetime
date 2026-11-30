@@ -1,0 +1,22 @@
+{
+  "name": "@edgetime/http",
+  "version": "0.1.0",
+  "description": "Zero-dependency HTTP building blocks: problem-details errors, bounded body readers, cookies, conditional requests and schema validation.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "@edgetime/example-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "types": "cf workers types --quiet",
+    "check-types": "cf workers types --quiet && tsc -p tsconfig.json",
+    "test:workers": "vitest run"
+  },
+  "dependencies": {
+    "@edgetime/auth": "workspace:*",
+    "@edgetime/cloudflare": "workspace:*",
+    "@edgetime/config": "workspace:*",
+    "@edgetime/http": "workspace:*",
+    "@edgetime/log": "workspace:*",
+    "@edgetime/middleware": "workspace:*",
+    "@edgetime/resilience": "workspace:*",
+    "@edgetime/router": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "catalog:",
+    "@cloudflare/vitest-plugin": "catalog:",
+    "vite": "catalog:",
+    "@cloudflare/workers-types": "catalog:",
+    "cf": "catalog:",
+    "jose": "catalog:",
+    "vitest": "catalog:"
+  }
+}

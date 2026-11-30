@@ -1,0 +1,22 @@
+{
+  "name": "@edgetime/config",
+  "version": "0.1.0",
+  "description": "Zero-dependency readers for text configuration: strict boolean flags and required variables.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ]
+}

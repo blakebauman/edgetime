@@ -1,0 +1,24 @@
+{
+  "name": "@edgetime/example-node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts",
+    "check-types": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@edgetime/auth": "workspace:*",
+    "@edgetime/config": "workspace:*",
+    "@edgetime/http": "workspace:*",
+    "@edgetime/log": "workspace:*",
+    "@edgetime/middleware": "workspace:*",
+    "@edgetime/node": "workspace:*",
+    "@edgetime/resilience": "workspace:*",
+    "@edgetime/router": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "jose": "catalog:"
+  }
+}

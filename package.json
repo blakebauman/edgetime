@@ -1,0 +1,27 @@
+{
+  "name": "edgetime-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.5",
+  "engines": {
+    "node": ">=24.13"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "check-types": "tsc -b && tsc -p tsconfig.test.json && pnpm -r --if-present check-types",
+    "test": "node --test 'packages/*/test/*.test.ts' 'examples/node/test/*.test.ts'",
+    "test:workers": "pnpm -r --if-present test:workers",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "size": "node scripts/size.mjs",
+    "bench": "node scripts/bench-router.mjs",
+    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-exclude='**/test/**' --test-coverage-exclude='**/node_modules/**' 'packages/*/test/*.test.ts' 'examples/node/test/*.test.ts'"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "catalog:",
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "typescript": "catalog:"
+  }
+}

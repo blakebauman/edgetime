@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { errorHandler } from '@edgetime/http';
+import { Router } from '@edgetime/router';
+import { SignJWT } from 'jose';
+import { seal, unauthorized, unseal } from '../src/index.ts';
+import { createJwtVerifier } from '../src/jwt.ts';
+import { createSessionCodec } from '../src/session.ts';
+
+const SECRET = 'k'.repeat(32);
+
+test('a challenge with text a header cannot carry is still a 401', async () => {
+  const app = new Router()
+    .get('/', () => {
+      throw unauthorized({
+        errorDescription: 'Token abgelaufen – bitte neu anmelden',
+        realm: 'a\u0001b',
+      });
+    })
+    .onError(errorHandler());
+  const response = await app.fetch(new Request('http://x/'));
+  assert.equal(response.status, 401);
+  assert.match(
+    response.headers.get('www-authenticate') ?? '',
+    /error_description="Token abgelaufen/,
+  );
+});
+
+test('invalid verifier numbers are refused when the verifier is built', () => {
+  const base = { keys: { secret: SECRET }, issuer: 'i', audience: 'a' };
+  assert.throws(() => createJwtVerifier({ ...base, maxTokenLength: Number.NaN }), RangeError);
+  for (const clockTolerance of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    assert.throws(() => createJwtVerifier({ ...base, clockTolerance }), RangeError);
+  }
+});
+
+test('a short retired secret fails every call, not only the ones that reach it', async () => {
+  const token = await seal(SECRET, 'dl', { a: 1 }, Math.floor(Date.now() / 1000) + 60);
+  await assert.rejects(unseal(token, 'dl', SECRET, ['']), /at least 32/);
+  assert.throws(
+    () => createSessionCodec({ secret: SECRET, previous: ['short'], ttl: 60 }),
+    /at least 32/,
+  );
+});
+
+test('a token has one accepted spelling: unused trailing bits are refused', async () => {
+  const next = (text: string): string => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    return text.slice(0, -1) + alphabet[alphabet.indexOf(text.at(-1)!) + 1];
+  };
+  const jwt = await new SignJWT({ sub: 'u' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuer('i')
+    .setAudience('a')
+    .setExpirationTime('2m')
+    .sign(new TextEncoder().encode(SECRET));
+  const verify = createJwtVerifier({ keys: { secret: SECRET }, issuer: 'i', audience: 'a' });
+  assert.equal((await verify(jwt)).sub, 'u');
+  await assert.rejects(verify(next(jwt)), { status: 401 });
+
+  const codec = createSessionCodec<{ a: number }>({ secret: SECRET, ttl: 60 });
+  const session = await codec.seal({ a: 1 });
+  assert.deepEqual(await codec.open(session), { a: 1 });
+  assert.equal(await codec.open(next(session)), undefined);
+});
