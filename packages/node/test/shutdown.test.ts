@@ -28,9 +28,14 @@ function get(port: number, path: string) {
 
 test('shutdown waits for requests in progress and their background work', async () => {
   const finished: string[] = [];
+  let started: () => void = () => {};
+  const inProgress = new Promise<void>((resolve) => {
+    started = resolve;
+  });
   const server = await serve(
     async (request, _env, ctx) => {
       const { pathname } = new URL(request.url);
+      started();
       if (pathname === '/slow') await pause(80);
       ctx.waitUntil(pause(60).then(() => void finished.push(`background ${pathname}`)));
       finished.push(`response ${pathname}`);
@@ -40,7 +45,8 @@ test('shutdown waits for requests in progress and their background work', async 
   );
   const { port } = server.address() as AddressInfo;
   const slow = get(port, '/slow');
-  await pause(20);
+  // Shutdown closes connections with no request in progress, so it must wait until this one is.
+  await inProgress;
   const drained = await server.shutdown({ timeout: 2000 });
   const answer = await slow;
   assert.equal(drained, true);
@@ -53,8 +59,13 @@ test('shutdown waits for requests in progress and their background work', async 
 });
 
 test('shutdown gives up after its timeout and closes what is left', async () => {
+  let started: () => void = () => {};
+  const inProgress = new Promise<void>((resolve) => {
+    started = resolve;
+  });
   const server = await serve(
     async () => {
+      started();
       await pause(5000);
       return new Response('late');
     },
@@ -62,10 +73,10 @@ test('shutdown gives up after its timeout and closes what is left', async () => 
   );
   const { port } = server.address() as AddressInfo;
   const stuck = get(port, '/').catch((error: unknown) => error);
-  await pause(20);
-  const started = Date.now();
+  await inProgress;
+  const shutdownAt = Date.now();
   assert.equal(await server.shutdown({ timeout: 50 }), false);
-  assert.ok(Date.now() - started < 2000);
+  assert.ok(Date.now() - shutdownAt < 2000);
   assert.ok((await stuck) instanceof Error);
 });
 
