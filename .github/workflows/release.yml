@@ -60,6 +60,13 @@ jobs:
       - name: Publish
         run: |
           for tarball in "$RUNNER_TEMP"/packages/*.tgz; do
+            spec=$(tar -xzOf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
+            # Already published, by an earlier attempt of this release or by hand: a re-run
+            # picks up where a failed one stopped.
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is already published, skipping"
+              continue
+            fi
             npm publish "$tarball" --provenance --access public
           done
 
