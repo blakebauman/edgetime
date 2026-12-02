@@ -185,3 +185,23 @@ test('scrubbing stays linear on adversarial input', () => {
     assert.ok(performance.now() - started < 200, unit);
   }
 });
+
+test('bound fields are copied when the logger is made', () => {
+  const { logger, records } = capture({ base: { service: 'api', apiKey: 'k' } });
+  const context = { tenant: 't1' };
+  const child = logger.child({ context });
+  context.tenant = 't2';
+  child.info('first');
+  assert.deepEqual(records[0]?.context, { tenant: 't1' });
+  assert.equal(records[0]?.apiKey, '[redacted]');
+});
+
+test('redaction stays right past the remembered names', () => {
+  const { logger, records } = capture();
+  for (let i = 0; i < 1500; i++) logger.info('x', { [`field${i}`]: 1, [`token${i}`]: 'secret' });
+  const last = records.at(-1);
+  assert.equal(last?.field1499, 1);
+  assert.equal(last?.token1499, '[redacted]');
+  logger.info('again', { token0: 'secret', field0: 2 });
+  assert.equal(records.at(-1)?.token0, '[redacted]');
+});

@@ -52,7 +52,10 @@ value that cannot be read becomes `[unreadable]` without affecting the rest of t
 `Set`, `URL` and `Headers` are logged by content, and binary data by its size.
 
 `child(fields)` returns a logger that adds `fields` to every record. Use it for request-scoped
-values; the logger itself holds no request state.
+values; the logger itself holds no request state. The fields of `base` and `child()` are copied,
+redacted and bounded once, when the logger is made, so changing an object afterwards does not
+change what later records show, and each record's own fields have the full size bound to
+themselves.
 
 Errors in fields are flattened to plain data, following `cause` chains. `serializeError` does the
 same on its own.

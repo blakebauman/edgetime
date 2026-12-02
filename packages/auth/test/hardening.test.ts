@@ -130,3 +130,34 @@ test('requireScopes refuses names that are not scope tokens', () => {
   }
   assert.doesNotThrow(() => requireScopes('files:write', 'https://api.example/read'));
 });
+
+test('a secret read through get() is reused for a minute, then read again', async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let reads = 0;
+  let secret = 'a'.repeat(32);
+  const store = {
+    get: async () => {
+      reads++;
+      return secret;
+    },
+  };
+  const sealed = await seal(store, 'aud', { id: 1 }, Math.floor(now / 1000) + 600);
+  assert.deepEqual(await unseal(sealed, 'aud', store, [], Math.floor(now / 1000)), { id: 1 });
+  assert.equal(reads, 1);
+  // A rotated secret is picked up once the minute is over.
+  secret = 'b'.repeat(32);
+  now += 61_000;
+  assert.equal(await unseal(sealed, 'aud', store, [], Math.floor(now / 1000)), undefined);
+  assert.equal(reads, 2);
+  // A failed or short read is not remembered.
+  const failing = {
+    get: async () => {
+      reads++;
+      return 'short';
+    },
+  };
+  await assert.rejects(seal(failing, 'aud', 1, Math.floor(now / 1000) + 60), /at least 32/);
+  await assert.rejects(seal(failing, 'aud', 1, Math.floor(now / 1000) + 60), /at least 32/);
+  assert.equal(reads, 4);
+});

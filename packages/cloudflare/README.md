@@ -50,6 +50,13 @@ a miss as well as on a hit, so a `Date` is a string both times. `ttl` must be 1 
 string; anything else throws. With
 `cache: undefined`, as `defaultCache()` returns outside Workers, `load` is always called.
 
+`staleWhileRevalidate` (seconds, 0 by default) keeps an entry for that long after `ttl`. During
+that time a request gets the expired value at once and a fresh one is loaded and stored through
+`waitUntil`; without `waitUntil` the request loads it in line. If that load fails, the expired
+value is returned instead of the error. Requests are not merged: each that finds the entry
+expired starts its own load, as each miss does, because a Worker cannot safely wait on work
+started by another request.
+
 ## Turnstile
 
 `verifyTurnstile` checks a Turnstile token with Siteverify. It never throws; every outcome other

@@ -18,10 +18,37 @@ const encoder = new TextEncoder();
 /** Imported keys by secret. Importing is the expensive step, and secrets are few and long-lived. */
 const imported = new Map<string, Promise<CryptoKey>>();
 
-export async function resolveSecret(key: SealKey): Promise<string> {
-  const value = typeof key === 'string' ? key : await key.get();
+/** How long a secret read through `get()` is reused before it is read again. */
+const SECRET_REUSE_MS = 60_000;
+/**
+ * Secrets read through `get()`, by the object that read them. Weakly held, so an object that is
+ * no longer used takes its secret with it. Only settled values are kept: a read in progress is
+ * never shared, since a Worker cannot wait on work another request started.
+ */
+const resolved = new WeakMap<object, { value: string; until: number }>();
+
+function assertLength(value: unknown): asserts value is string {
   // A floor, not a target: 32 random bytes are 43 characters in base64 and 64 in hex.
-  if (value.length < 32) throw new Error('Secret must be at least 32 characters');
+  if (typeof value !== 'string' || value.length < 32) {
+    throw new Error('Secret must be at least 32 characters');
+  }
+}
+
+/**
+ * The secret behind a key. One read through `get()` is reused for up to a minute, so a seal or
+ * session does not call the secret store every time; a rotated secret is picked up within that.
+ */
+export async function resolveSecret(key: SealKey): Promise<string> {
+  if (typeof key === 'string') {
+    assertLength(key);
+    return key;
+  }
+  const known = resolved.get(key);
+  const now = Date.now();
+  if (known && now < known.until) return known.value;
+  const value = await key.get();
+  assertLength(value);
+  resolved.set(key, { value, until: now + SECRET_REUSE_MS });
   return value;
 }
 

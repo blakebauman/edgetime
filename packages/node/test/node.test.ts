@@ -134,7 +134,9 @@ test('a proxied fetch response is sent with framing that matches its decoded bod
       headers: { 'accept-encoding': 'identity' },
     });
     assert.equal(response.headers.get('content-encoding'), null);
-    assert.equal(response.headers.get('content-length'), null);
+    // Never the upstream's compressed length: either chunked, or the decoded body's own length.
+    const length = response.headers.get('content-length');
+    assert.ok(length === null || Number(length) === Buffer.byteLength(text), String(length));
     assert.equal(await response.text(), text);
   }
 });

@@ -50,7 +50,9 @@ process.once('SIGTERM', async () => {
 
 ## Behaviour
 
-- Request and response bodies are streamed, with backpressure.
+- Request and response bodies are streamed, with backpressure. Each response chunk is written as
+  soon as it is produced, so server-sent events are not delayed. A body that is already complete
+  in its first chunk is sent with a `Content-Length` instead of chunked encoding.
 - The request's `signal` aborts when the client disconnects before the response is complete, so
   a handler can pass it to upstream calls. A client that leaves mid-response is not reported to
   `onError`.
