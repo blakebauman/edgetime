@@ -250,3 +250,52 @@ test('retry delays are clamped to what a queue accepts, and unstorable values ar
   assert.equal(store.size, 0);
   assert.equal(await cached({ cache, key: '\ud800', ttl: 60 }, async () => 'loaded'), 'loaded');
 });
+
+test('cached serves a stale entry while it reloads, and instead of a failing load', async (t) => {
+  const store = new Map<string, Response>();
+  const cache: ResponseCache = {
+    match: async (key) => store.get(key)?.clone(),
+    put: async (key, response) => void store.set(key, response),
+  };
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let loads = 0;
+  let failing = false;
+  const load = async () => {
+    if (failing) throw new Error('origin down');
+    return { n: ++loads };
+  };
+  const pending: Promise<unknown>[] = [];
+  const options = {
+    cache,
+    key: 'profile/v1/1',
+    ttl: 60,
+    staleWhileRevalidate: 30,
+    waitUntil: (p: Promise<unknown>) => void pending.push(p),
+  };
+  assert.deepEqual(await cached(options, load), { n: 1 });
+  await Promise.all(pending.splice(0));
+  assert.equal([...store.values()][0]?.headers.get('cache-control'), 'max-age=90');
+
+  // Expired but within the grace period: the old value now, the new one in the background.
+  now += 70_000;
+  assert.deepEqual(await cached(options, load), { n: 1 });
+  await Promise.all(pending.splice(0));
+  assert.equal(loads, 2);
+  assert.deepEqual(await cached(options, load), { n: 2 });
+
+  // Without waitUntil a stale entry is reloaded in line, and kept when the load fails.
+  now += 70_000;
+  failing = true;
+  const inline = { ...options, waitUntil: undefined };
+  assert.deepEqual(await cached(inline, load), { n: 2 });
+  failing = false;
+  assert.deepEqual(await cached(inline, load), { n: 3 });
+
+  // Without a grace period an expired entry is a miss.
+  now += 70_000;
+  assert.deepEqual(await cached({ ...options, staleWhileRevalidate: 0 }, load), { n: 4 });
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(cached({ ...options, staleWhileRevalidate: bad }, load), RangeError);
+  }
+});

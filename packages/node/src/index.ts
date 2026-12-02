@@ -1,6 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 
 /** The execution context handed to the handler. Failures of background work are reported. */
 export interface NodeContext {
@@ -171,28 +170,109 @@ export async function sendResponse(response: Response, outgoing: ServerResponse)
     outgoing.end();
     return;
   }
-  const source = Readable.fromWeb(response.body as never);
   const declared = outgoing.getHeader('content-length');
-  if (declared === undefined) {
-    await pipeline(source, outgoing);
-    return;
-  }
-  // A body longer than its declared length would be read by the peer as a second response, and
-  // a shorter one would leave it waiting, so the bytes are counted on their way out.
-  const length = Number(declared);
-  await pipeline(
-    source,
-    async function* (chunks: AsyncIterable<Uint8Array>) {
-      let sent = 0;
-      for await (const chunk of chunks) {
-        sent += chunk.byteLength;
-        if (sent > length) throw new Error('Response body is longer than its Content-Length');
-        yield chunk;
+  await writeBody(response.body, outgoing, declared === undefined ? undefined : Number(declared));
+}
+
+/** Raised when the client goes away while the body is being written. */
+function prematureClose(): Error {
+  return Object.assign(new Error('The client closed the connection'), {
+    code: 'ERR_STREAM_PREMATURE_CLOSE',
+  });
+}
+
+/** Resolves once `outgoing` can take more data, and rejects if it closes first. */
+function writable(outgoing: ServerResponse): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const done = (error?: Error): void => {
+      outgoing.off('drain', drained);
+      outgoing.off('close', closed);
+      outgoing.off('error', done);
+      if (error) reject(error);
+      else resolve();
+    };
+    const drained = (): void => done();
+    const closed = (): void => done(prematureClose());
+    outgoing.on('drain', drained);
+    outgoing.on('close', closed);
+    outgoing.on('error', done);
+  });
+}
+
+/** Stands for "not settled yet" when peeking at a read. */
+const PENDING = Promise.resolve(undefined);
+
+/**
+ * Writes a body with backpressure, each chunk as soon as it arrives. When the body turns out to
+ * be a single chunk, because the stream had already ended by the time it was read, the chunk goes
+ * out with `end()`, so Node sends it with a `Content-Length` instead of chunked encoding. With
+ * `length`, the bytes are counted on their way out: a longer body would be read by the peer as a
+ * second response and a shorter one would leave it waiting.
+ */
+async function writeBody(
+  body: ReadableStream<Uint8Array>,
+  outgoing: ServerResponse,
+  length: number | undefined,
+): Promise<void> {
+  const reader = body.getReader();
+  let sent = 0;
+  const count = (chunk: Uint8Array): void => {
+    sent += chunk.byteLength;
+    if (length !== undefined && sent > length) {
+      throw new Error('Response body is longer than its Content-Length');
+    }
+  };
+  try {
+    let held: Uint8Array | undefined;
+    let first = true;
+    // Each read is started ahead of time. Its rejection is still seen when it is awaited; the
+    // guard only keeps one that is never awaited, after a failure, from going unhandled.
+    const ahead = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+      const read = reader.read();
+      read.catch(() => {});
+      return read;
+    };
+    let next = ahead();
+    for (;;) {
+      const { done, value } = await next;
+      if (outgoing.destroyed) throw prematureClose();
+      if (done) break;
+      next = ahead();
+      if (value.byteLength === 0) continue;
+      count(value);
+      if (first) {
+        first = false;
+        // A read that has already settled wins the race; one still waiting does not, so a
+        // stream that is still producing never has its first chunk held back.
+        const peek = await Promise.race([next, PENDING]);
+        if (peek?.done) {
+          held = value;
+          break;
+        }
       }
-      if (sent !== length) throw new Error('Response body is shorter than its Content-Length');
-    },
-    outgoing,
-  );
+      if (!outgoing.write(value)) await writable(outgoing);
+    }
+    if (length !== undefined && sent !== length) {
+      throw new Error('Response body is shorter than its Content-Length');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const closed = (): void => {
+        outgoing.off('error', failed);
+        if (outgoing.writableFinished) resolve();
+        else reject(prematureClose());
+      };
+      const failed = (error: Error): void => {
+        outgoing.off('close', closed);
+        reject(error);
+      };
+      outgoing.once('close', closed);
+      outgoing.once('error', failed);
+      outgoing.end(held);
+    });
+  } catch (error) {
+    reader.cancel(error).catch(() => {});
+    throw error;
+  }
 }
 
 /** How much of an unread request body is read and thrown away to keep a connection usable. */

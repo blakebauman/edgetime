@@ -92,6 +92,9 @@ const grant = await unseal<{ file: string }>(token, 'download', env.SEAL_KEY, [e
 
 A key is a string or anything with `get(): Promise<string>`, such as a secret-store client. To
 rotate, deploy the new key and pass the old one in the `previous` list until its seals expire.
+A secret read through `get()` is reused for up to a minute, per key object, by seals and sessions
+alike; a changed secret is picked up within that minute. A read that fails or returns fewer than
+32 characters is not remembered.
 
 ## Sessions
 

@@ -10,13 +10,35 @@ import type {
   VarsOf,
 } from './types.ts';
 
-/** Raised by the router itself for unmatched paths (404) and unmatched methods (405). */
+/** `Error`, with the stack-trace limit that V8 and JavaScriptCore expose on it. */
+const TracedError = Error as ErrorConstructor & { stackTraceLimit?: number | undefined };
+
+/**
+ * Raised by the router itself for unmatched paths (404) and unmatched methods (405). It carries
+ * no stack trace: it always comes from the router's own matching, and recording a trace would
+ * make every miss several times dearer than a hit.
+ */
 export class RouteError extends Error {
   readonly status: 404 | 405;
   readonly headers: Record<string, string> | undefined;
 
   constructor(status: 404 | 405, headers?: Record<string, string>) {
-    super(status === 404 ? 'Not Found' : 'Method Not Allowed');
+    const { stackTraceLimit } = TracedError;
+    let limited = false;
+    if (typeof stackTraceLimit === 'number') {
+      try {
+        // Restored before anything else runs. A runtime that froze it keeps its traces.
+        TracedError.stackTraceLimit = 0;
+        limited = true;
+      } catch {
+        // Nothing to restore.
+      }
+    }
+    try {
+      super(status === 404 ? 'Not Found' : 'Method Not Allowed');
+    } finally {
+      if (limited) TracedError.stackTraceLimit = stackTraceLimit;
+    }
     this.name = 'RouteError';
     this.status = status;
     this.headers = headers;
@@ -518,11 +540,23 @@ export class Router<T extends AppTypes = AppTypes> {
       if (underPrefix(path, scoped.prefix)) stack.push(scoped.fn);
     }
 
-    const allowed = new Set<string>();
-    const values: string[] = [];
-    const route =
-      pick(this.#literals.get(path) ?? EMPTY, method) ??
-      search(this.#root, path === '/' ? [] : path.slice(1).split('/'), 0, method, values, allowed);
+    // A literal route is one lookup; only a miss there pays for the walk and its bookkeeping.
+    const literal = this.#literals.get(path);
+    let route = literal && pick(literal, method);
+    let values = NO_VALUES;
+    let allowed: Set<string> | undefined;
+    if (!route) {
+      values = [];
+      allowed = new Set();
+      route = search(
+        this.#root,
+        path === '/' ? [] : path.slice(1).split('/'),
+        0,
+        method,
+        values,
+        allowed,
+      );
+    }
 
     if (route) {
       let unsafe = false;
@@ -541,21 +575,24 @@ export class Router<T extends AppTypes = AppTypes> {
         c.params = params;
       }
       if (unsafe) {
-        stack.push(() => {
-          throw new RouteError(404);
-        });
+        stack.push(() => this.#fail(new RouteError(404), c));
       } else {
         for (const handler of route.handlers) stack.push(handler);
       }
     } else {
-      stack.push(() => unmatched(method, this.#literals.get(path), allowed));
+      const known = allowed ?? new Set<string>();
+      // Answered directly rather than thrown: the outcome is the same, without unwinding.
+      stack.push(() => {
+        const answer = unmatched(method, literal, known);
+        return answer instanceof Response ? answer : this.#fail(answer, c);
+      });
     }
 
     const handlers = stack as unknown as Middleware<T>[];
     const run = async (index: number): Promise<Response> => {
       try {
         const handler = handlers[index];
-        if (!handler) throw new RouteError(404);
+        if (!handler) return await this.#fail(new RouteError(404), c);
         let advanced = false;
         const response = await handler(c, () => {
           if (advanced) throw new Error('next() was called more than once');
@@ -587,7 +624,8 @@ export class Router<T extends AppTypes = AppTypes> {
   }
 }
 
-const EMPTY: Endpoint = new Map();
+/** Shared by every request with no parameters; nothing ever adds to it. */
+const NO_VALUES: string[] = [];
 
 function search(
   node: Node,
@@ -619,6 +657,8 @@ function search(
     if (route) return route;
     values.pop();
   }
+  // Joined only when there is a wildcard to receive it.
+  if (!node.wildcard) return undefined;
   return wildcard(node, segments.slice(index).join('/'), method, values, allowed);
 }
 
@@ -639,14 +679,19 @@ function wildcard(
   return undefined;
 }
 
-function unmatched(method: string, literal: Endpoint | undefined, allowed: Set<string>): Response {
+/** The answer for a request no route took: the `OPTIONS` response, or the error to fail with. */
+function unmatched(
+  method: string,
+  literal: Endpoint | undefined,
+  allowed: Set<string>,
+): Response | RouteError {
   if (literal) for (const m of literal.keys()) allowed.add(m);
-  if (allowed.size === 0) throw new RouteError(404);
+  if (allowed.size === 0) return new RouteError(404);
   if (allowed.has('GET')) allowed.add('HEAD');
   allowed.add('OPTIONS');
   const allow = [...allowed].sort().join(', ');
   if (method === 'OPTIONS') return new Response(null, { status: 204, headers: { allow } });
-  throw new RouteError(405, { allow });
+  return new RouteError(405, { allow });
 }
 
 /**
@@ -686,10 +731,16 @@ function describedResponse(error: unknown): Response | undefined {
     const { status } = shaped;
     if (typeof status === 'number' && status >= 400 && status <= 499) {
       // Only the router's own messages are known to be safe to show.
-      const body = error instanceof RouteError ? error.message : 'Request failed';
-      const headers = new Headers(error instanceof RouteError ? error.headers : undefined);
-      headers.set('content-type', 'text/plain; charset=utf-8');
-      return new Response(body, { status, headers });
+      if (error instanceof RouteError) {
+        return new Response(error.message, {
+          status,
+          headers: { ...error.headers, 'content-type': 'text/plain; charset=utf-8' },
+        });
+      }
+      return new Response('Request failed', {
+        status,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
     }
   }
   return undefined;

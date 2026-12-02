@@ -130,3 +130,47 @@ test('a very large unread body closes the connection after the response', async 
   assert.match(outcome.head, /^HTTP\/1\.1 413 /);
   assert.equal(outcome.closed, true);
 });
+
+test('a streamed body is sent as it is produced, and a single chunk with its length', async (t) => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const server = await serve(
+    (request) => {
+      if (new URL(request.url).pathname === '/once') return new Response('whole body');
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('event: first\n\n'));
+            await gate;
+            controller.enqueue(new TextEncoder().encode('event: second\n\n'));
+            controller.close();
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    },
+    { env: {}, port: 0, hostname: '127.0.0.1' },
+  );
+  t.after(() => server.shutdown({ timeout: 1000 }));
+  const { port } = server.address() as AddressInfo;
+
+  const once = await fetch(`http://127.0.0.1:${port}/once`);
+  assert.equal(once.headers.get('content-length'), '10');
+  assert.equal(await once.text(), 'whole body');
+
+  // The first event arrives while the stream is still open; it is not held for the next one.
+  const events = await fetch(`http://127.0.0.1:${port}/events`);
+  const reader = events.body!.getReader();
+  const first = await reader.read();
+  assert.equal(new TextDecoder().decode(first.value), 'event: first\n\n');
+  release();
+  let rest = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest += new TextDecoder().decode(value);
+  }
+  assert.equal(rest, 'event: second\n\n');
+});
