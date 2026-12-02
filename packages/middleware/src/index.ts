@@ -7,13 +7,16 @@ export {
 } from './observe.ts';
 export {
   clientAddress,
+  type EnforceRateLimitOptions,
   enforceRateLimit,
+  type FallbackOptions,
   type MemoryRateLimiterOptions,
   memoryRateLimiter,
   type RateLimiter,
   type RateLimitOptions,
   type RateLimitResult,
   rateLimit,
+  withFallback,
 } from './rate-limit.ts';
 export {
   bodyLimit,

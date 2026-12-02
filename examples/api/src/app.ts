@@ -103,6 +103,9 @@ const v1 = new Router<App>()
     rateLimit<App>({
       limiter: (c) => c.env.reportLimit,
       key: (c) => `reports:${c.get('auth').subject}`,
+      // An exact limit on costly work: if the limiter is down, refuse rather than run unlimited.
+      onLimiterError: 'reject',
+      onError: (error) => log.error('report limiter failed', { error }),
     }),
     async (c) => {
       const input = await parseJson(c.req, reportInput, { limit: 16 * 1024 });
@@ -150,13 +153,17 @@ const health: Extension<{ vars: { requestId: string } }> = (router) => {
 export const app: Router<App> = new Router<App>()
   .use(requestId(), accessLog({ logger: log }), secureHeaders())
   // The limit covers the API only, so no client can make health probes fail. A deployment that
-  // lost its limiter answers 503 instead of serving the API unlimited.
+  // has no limiter answers 503 instead of serving the API unlimited. A limiter that fails at
+  // run time lets requests through: this general limit protects capacity, not secrets, and the
+  // entry files wrap it with a per-instance fallback.
   .use(
     '/v1',
     rateLimit<App>({
       limiter: (c) => c.env.apiLimit,
       key: (c) => c.env.clientAddress(c.req),
       required: true,
+      onLimiterError: 'allow',
+      onError: (error) => log.warn('api limiter failed', { error }),
     }),
     // No route accepts more than this, however the body is sent or read.
     bodyLimit(256 * 1024),
