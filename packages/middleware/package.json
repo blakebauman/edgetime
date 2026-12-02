@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "url": "git+https://github.com/edgetime-dev/edgetime.git",
     "directory": "packages/middleware"
   },
   "description": "Request ID, access log, CORS, security headers, origin checks and rate limiting for @edgetime/router.",

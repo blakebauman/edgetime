@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report vulnerabilities privately through
-[GitHub's private vulnerability reporting](https://github.com/blakebauman/edgetime/security/advisories/new).
+[GitHub's private vulnerability reporting](https://github.com/edgetime-dev/edgetime/security/advisories/new).
 Do not open a public issue.
 
 Include the affected package and version, what an attacker can do, and the smallest request or
