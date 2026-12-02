@@ -82,7 +82,14 @@ export function cors(options: CorsOptions): Middleware {
   const allows =
     typeof origin === 'function'
       ? // Only a plain `true` allows: a promise, as an async predicate returns, is not a yes.
-        (value: string) => (origin(value) as unknown) === true
+        // One that throws allows nothing either.
+        (value: string) => {
+          try {
+            return (origin(value) as unknown) === true;
+          } catch {
+            return false;
+          }
+        }
       : origin === '*'
         ? () => true
         : typeof origin === 'string'
@@ -137,7 +144,10 @@ export function cors(options: CorsOptions): Middleware {
   };
 }
 
-/** Header defaults suited to an API or an app that frames nothing and is framed by nothing. */
+/**
+ * Header defaults suited to an API that frames nothing and is framed by nothing. An application
+ * that serves HTML replaces `content-security-policy` with a policy for its pages.
+ */
 export const SECURE_HEADER_DEFAULTS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
@@ -146,6 +156,8 @@ export const SECURE_HEADER_DEFAULTS: Readonly<Record<string, string>> = {
   'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  // An API response is data, never a document: nothing in it may load or frame anything.
+  'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
 };
 
 /**

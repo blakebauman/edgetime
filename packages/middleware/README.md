@@ -46,9 +46,11 @@ query string is left out. A 5xx is logged at `error` with the thrown error attac
 
 Adds the headers in `SECURE_HEADER_DEFAULTS` to every response: `X-Content-Type-Options`,
 `X-Frame-Options: DENY`, `Referrer-Policy`, `Strict-Transport-Security`,
-`Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` and `Permissions-Policy`. Pass a
-value to add or replace a header, or `false` to drop one. A header the handler already set is
-kept. No `Content-Security-Policy` is set by default; add one for responses that serve HTML.
+`Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`, `Permissions-Policy` and
+`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`. Pass a value to add or
+replace a header, or `false` to drop one. A header the handler already set is kept. The default
+policy suits an API, whose responses load nothing; an application that serves HTML passes its own
+`content-security-policy`.
 
 ## `cors(options)`
 
@@ -56,7 +58,7 @@ Answers preflight requests and adds CORS headers for allowed origins.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `origin` | required | `'*'`, one origin, a list, or a predicate that returns `true`. Origins are written as a browser sends them, with no trailing slash; any other spelling throws. With `'*'` the header is sent on every response, so a cached copy works for any caller. |
+| `origin` | required | `'*'`, one origin, a list, or a predicate that returns `true`; a predicate that throws allows nothing. Origins are written as a browser sends them, with no trailing slash; any other spelling throws. With `'*'` the header is sent on every response, so a cached copy works for any caller. |
 | `methods` | `GET, HEAD, POST, PUT, PATCH, DELETE` | Methods allowed in preflight. |
 | `allowHeaders` | echoes the request | Request headers allowed in preflight. Required with `credentials`, so a credentialed caller is never granted every header it asks for. |
 | `exposeHeaders` | none | Response headers scripts may read. |
@@ -88,9 +90,11 @@ Answers `429` with `Retry-After` once the limiter refuses a key.
 | `limiter` | required | Returns the limiter for a request: anything with `limit({ key })`. |
 | `key` | required | What to count by, such as the caller's identity or the client address. It returns a non-empty string, or `undefined` when the key is not known for this request; anything else, including a promise, fails the request. |
 | `onMissingKey` | `'reject'` | What to do when `key` returns `undefined`: `'reject'` answers `503`, `'skip'` lets the request through unlimited. |
-| `retryAfter` | `60` | Seconds sent in `Retry-After`. |
+| `retryAfter` | `60` | Seconds sent in `Retry-After` when the limiter does not report when its window ends. |
 | `detail` | `Rate limit exceeded` | Message sent with the `429`. |
-| `required` | `false` | Answer `503` when `limiter` returns `undefined`. |
+| `headers` | `false` | Send a `RateLimit` header, as in the IETF `ratelimit-headers` draft, with the requests left and the seconds until the window ends, wherever the limiter reported them. |
+| `policy` | `default` | The policy name in that header. |
+| `required` | `false` | Answer `503` when `limiter` returns `undefined`. A function that returns anything but `false` counts as required. |
 
 When `limiter` returns `undefined` and `required` is off, the request is not limited. That lets
 local runs work without the binding. Set `required: true`, or a function of the context, wherever
@@ -105,8 +109,17 @@ in one shared bucket would let one caller exhaust it for all the others. Use
 and returns `undefined` when it is absent or empty. Name only a header the platform overwrites on every
 request; one the client controls lets callers choose their own key.
 
-`enforceRateLimit(limiter, key, { retryAfter?, detail? })` does the same check inside a handler,
-for a key that depends on input the handler has parsed. It throws the `429`.
+A limiter is anything with `limit({ key })` resolving to `{ success, remaining?, resetAt? }`,
+where `resetAt` is when the window ends in Unix milliseconds. When a refusal carries a `resetAt`
+within a year, `Retry-After` counts down to it instead of using `retryAfter`.
+
+Every callback fails closed. A `limiter`, `key` or `required` function that throws, or a limiter
+whose `limit()` rejects, refuses the request with `503`, or with the `HttpError` the callback
+threw. Nothing that fails can let a request skip the limit.
+
+`enforceRateLimit(limiter, key, { retryAfter?, detail?, headers?, policy? })` does the same check
+inside a handler, for a key that depends on input the handler has parsed. It throws the `429` and
+otherwise resolves to what the limiter reported.
 
 `memoryRateLimiter({ limit, period, maxKeys? })` is a fixed-window limiter held in process memory,
 for single-process servers and tests. It tracks at most `maxKeys` keys (10 000 by default); past

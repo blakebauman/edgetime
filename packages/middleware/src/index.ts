@@ -12,6 +12,7 @@ export {
   memoryRateLimiter,
   type RateLimiter,
   type RateLimitOptions,
+  type RateLimitResult,
   rateLimit,
 } from './rate-limit.ts';
 export {
