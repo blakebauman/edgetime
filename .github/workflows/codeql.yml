@@ -17,9 +17,13 @@ permissions:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    # Code scanning needs GitHub Advanced Security on a private repository. Set the repository
+    # variable ADVANCED_SECURITY to `true` where it is available, or once the repository is public.
+    if: vars.ADVANCED_SECURITY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
+      actions: read
       contents: read
       security-events: write
     strategy:

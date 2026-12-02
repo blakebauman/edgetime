@@ -73,7 +73,9 @@ jobs:
 
   dependency-review:
     name: Dependency review
-    if: github.event_name == 'pull_request'
+    # Needs the dependency graph, which on a private repository needs GitHub Advanced Security;
+    # see ADVANCED_SECURITY in codeql.yml.
+    if: github.event_name == 'pull_request' && vars.ADVANCED_SECURITY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
