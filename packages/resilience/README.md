@@ -23,7 +23,8 @@ const invoice = await retry(() => billing.fetchInvoice(id), {
 | `attempts` | `3` | Total tries, including the first. |
 | `delay` | 100 ms doubling to 2 s, with full jitter | Milliseconds to wait before each retry, counted from 1. A result that is not a positive finite number means no wait. |
 | `retryable` | every failure | Return `true` to try again. Anything else, a throw or a promise stops and throws the failure. |
-| `signal` | none | Aborting stops the wait and throws the abort reason. |
+| `signal` | none | Aborting stops the wait and throws the abort reason. It is also passed to `operation` as its second argument. |
+| `timeout` | none | Milliseconds each attempt may take. A slower attempt fails with `TimeoutError`, which is retried like any other failure, and the signal passed to it is aborted. |
 | `sleep` | timer | Replaces the timer, for tests. |
 
 ## `firstAvailable(sources, options?)`
@@ -33,7 +34,8 @@ source that throws hands over to the next. It returns `undefined` only when ever
 and none had the value. If any source failed and no other had the value, it throws the first
 error: the source that is down may hold what the others lack, so an outage is not reported as a
 missing value. `onError(error, index)` is called for each failing source; if it throws,
-the next source is still tried.
+the next source is still tried. With `timeout`, a source that takes longer than that many
+milliseconds counts as failed with a `TimeoutError`, and the signal it receives is aborted.
 
 ## `writeAll(writes, options?)`
 
@@ -42,7 +44,9 @@ afterwards, and a failure goes to `onError(error, index)` without failing the ca
 can fall behind until the write is repeated. It resolves to the number of failed replica writes.
 Pass `waitUntil` to let replica writes finish in the background; the result is then `0`. Pass it
 as `(promise) => ctx.waitUntil(promise)`: a bare `ctx.waitUntil` loses its receiver and throws,
-in which case the replicas are waited for instead.
+in which case the replicas are waited for instead. With `timeout`, each write may take that many
+milliseconds: a slow primary fails the call with a `TimeoutError`, and a slow replica is reported
+to `onError`.
 
 Both functions skip an entry that is `false`, `null` or `undefined`, so a second store is one
 conditional entry:
@@ -61,6 +65,19 @@ const object = await firstAvailable([
 ```
 
 A body that can only be read once, such as a stream, needs a separate copy for each write.
+
+## `withTimeout(call, ms, { signal? })`
+
+Calls `call(signal)` and settles with its result, or rejects with a `TimeoutError` (carrying
+`timeout`) once `ms` milliseconds pass, aborting `signal` at that point. Aborting the optional
+outer `signal` settles it at once with the abort reason. A call that ignores its signal keeps
+running, but nothing waits for it. `ms` must be above 0 and at most a day.
+
+```ts
+import { withTimeout } from '@edgetime/resilience';
+
+const profile = await withTimeout((signal) => fetch(profileUrl, { signal }), 2000);
+```
 
 ## `mapLimit(items, limit, call)`
 

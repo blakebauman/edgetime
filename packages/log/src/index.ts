@@ -29,6 +29,12 @@ export interface LoggerOptions {
    * exactly that name, for short words such as `=key`. Defaults to {@link DEFAULT_REDACT}.
    */
   redact?: readonly string[];
+  /**
+   * Also looks for secrets inside string values and the message: `Bearer` and `Basic`
+   * credentials, JWT and JWE compact tokens, and the user, password, query and fragment of a
+   * URL. Each is replaced with `[redacted]`. Defaults to `true`.
+   */
+  scrub?: boolean;
   /** Where records go. Defaults to one JSON line on the matching `console` method. */
   sink?: (record: LogRecord) => void;
 }
@@ -64,6 +70,47 @@ export const DEFAULT_REDACT: readonly string[] = [
 interface Redaction {
   readonly contains: readonly string[];
   readonly exact: ReadonlySet<string>;
+  readonly scrub: boolean;
+}
+
+/**
+ * Secrets that show up inside values: an authorization credential, a compact JWT or JWE, and the
+ * user information, query and fragment of a URL. Each repeated part is a character class that
+ * excludes whatever ends it, and a URL always matches once its scheme does, so matching stays
+ * linear in the length of the text.
+ */
+const SECRET_VALUE =
+  /\b(Bearer|Basic)(\s+)([A-Za-z0-9\-._~+/]+=*)|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){1,3}|(\bhttps?:\/\/)([^\s/?#@]*@)?([^\s?#]*)([?#]\S*)?/gi;
+
+/** Words that follow `Bearer` or `Basic` in prose rather than as a credential. */
+function looksLikeCredential(text: string): boolean {
+  if (text.length < 8) return false;
+  return /[0-9+/=._~-]/.test(text) || (/[a-z]/.test(text) && /[A-Z]/.test(text.slice(1)));
+}
+
+/** Replaces secrets found inside a string with `[redacted]`. */
+export function scrubSecrets(text: string): string {
+  if (text.length < 8) return text;
+  return text.replace(
+    SECRET_VALUE,
+    (
+      match: string,
+      scheme?: string,
+      space?: string,
+      credential?: string,
+      origin?: string,
+      userinfo?: string,
+      rest?: string,
+      query?: string,
+    ) => {
+      if (scheme !== undefined) {
+        return looksLikeCredential(credential!) ? `${scheme}${space}[redacted]` : match;
+      }
+      if (origin === undefined) return '[redacted]';
+      if (userinfo === undefined && query === undefined) return match;
+      return `${origin}${userinfo === undefined ? '' : '[redacted]@'}${rest}${query === undefined ? '' : `${query[0]}[redacted]`}`;
+    },
+  );
 }
 
 const normalizeName = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -128,7 +175,7 @@ function safeUrl(url: URL): string {
  * and a value that cannot be read costs only itself, never the record.
  */
 function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budget): unknown {
-  if (typeof value === 'string') return clip(value, budget);
+  if (typeof value === 'string') return clip(redact.scrub ? scrubSecrets(value) : value, budget);
   if (typeof value === 'function' || typeof value === 'symbol') return undefined;
   if (typeof value === 'bigint') return clip(value.toString(), budget);
   if (value === null || typeof value !== 'object') {
@@ -271,7 +318,10 @@ export function createLogger(options: LoggerOptions = {}): Logger {
     }
   };
   const words = options.redact ?? DEFAULT_REDACT;
+  const scrub = options.scrub ?? true;
+  if (typeof scrub !== 'boolean') throw new TypeError('Log scrub must be a boolean');
   const redact: Redaction = {
+    scrub,
     contains: words
       .filter((word) => !word.startsWith('='))
       .map(normalizeName)
@@ -290,7 +340,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       const time = new Date().toISOString();
       let message: string;
       try {
-        const raw = String(text);
+        const raw = scrub ? scrubSecrets(String(text)) : String(text);
         message = raw.length > MAX_STRING ? `${raw.slice(0, MAX_STRING)}[truncated]` : raw;
       } catch {
         message = '[unreadable]';

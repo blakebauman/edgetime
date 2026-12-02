@@ -49,6 +49,11 @@ export interface JwtVerifierOptions {
   clockTolerance?: number;
   /** Tokens longer than this are rejected before any parsing. Defaults to 8192 characters. */
   maxTokenLength?: number;
+  /**
+   * The oldest token accepted, measured from its `iat`, in seconds or as a jose duration such as
+   * `'1h'`. When set, `iat` is required. Defaults to no limit beyond `exp`.
+   */
+  maxTokenAge?: number | string;
 }
 
 /** Marks a failure of the key source, as opposed to a failure of the token. */
@@ -78,6 +83,10 @@ function fromKeySource(resolver: JWTVerifyGetKey): JWTVerifyGetKey {
     }
   };
 }
+
+/** The durations jose understands; anything else would fail every token instead of start-up. */
+const DURATION =
+  /^\d+(?:\.\d+)? ?(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|years?|yrs?|y)$/i;
 
 function assertExpected(name: string, value: unknown): void {
   const values = Array.isArray(value) ? value : [value];
@@ -155,13 +164,29 @@ export function createJwtVerifier(
     throw new TypeError('JWT keys must be one of jwksUrl, secret, key or a resolver function');
   }
 
+  const { maxTokenAge } = options;
+  if (
+    maxTokenAge !== undefined &&
+    !(typeof maxTokenAge === 'number' && maxTokenAge > 0 && Number.isFinite(maxTokenAge)) &&
+    !(typeof maxTokenAge === 'string' && DURATION.test(maxTokenAge))
+  ) {
+    throw new TypeError('JWT maxTokenAge must be a positive number of seconds or a duration');
+  }
   const verifyOptions = {
     issuer: options.issuer,
     audience: options.audience,
     algorithms: options.algorithms ?? (symmetric ? ['HS256'] : ['RS256', 'ES256', 'EdDSA']),
     clockTolerance: options.clockTolerance ?? 5,
-    requiredClaims: [...new Set(['exp', 'sub', ...(options.requiredClaims ?? [])])],
+    requiredClaims: [
+      ...new Set([
+        'exp',
+        'sub',
+        ...(maxTokenAge === undefined ? [] : ['iat']),
+        ...(options.requiredClaims ?? []),
+      ]),
+    ],
     ...(options.typ === undefined ? {} : { typ: options.typ }),
+    ...(maxTokenAge === undefined ? {} : { maxTokenAge }),
   };
 
   const maxTokenLength = options.maxTokenLength ?? 8192;
@@ -231,15 +256,43 @@ export function jwtAuth<T extends AppTypes = AppTypes>(options: JwtAuthOptions<T
       throw new TypeError(`jwtAuth ${name} must be a function`);
     }
   }
+  const invalid = (): HttpError =>
+    unauthorized({ ...options.challenge, error: 'invalid_token' }, 'Invalid token');
   return async (c, next) => {
-    const token: unknown = options.token ? options.token(c) : bearerToken(c.req);
+    // Each callback fails closed. A token reader or subject picker that throws leaves the caller
+    // unauthenticated (401); a verifier that cannot be resolved leaves the token unjudged (503).
+    let token: unknown;
+    try {
+      token = options.token ? options.token(c) : bearerToken(c.req);
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      const failed = unauthorized(options.challenge);
+      failed.cause = error;
+      throw failed;
+    }
     // Anything but a non-empty string is a missing token, whatever a custom reader returned.
     if (typeof token !== 'string' || token === '') throw unauthorized(options.challenge);
-    const claims = await options.verifier(c)(token);
-    const subject = options.subject ? options.subject(claims) : claims.sub;
-    if (typeof subject !== 'string' || subject === '') {
-      throw unauthorized({ ...options.challenge, error: 'invalid_token' }, 'Invalid token');
+    let verify: JwtVerifier;
+    try {
+      verify = options.verifier(c);
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(503, { detail: 'Token verification is unavailable', cause: error });
     }
+    if (typeof verify !== 'function') {
+      throw new HttpError(503, { detail: 'Token verification is unavailable' });
+    }
+    const claims = await verify(token);
+    let subject: unknown;
+    try {
+      subject = options.subject ? options.subject(claims) : claims.sub;
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      const failed = invalid();
+      failed.cause = error;
+      throw failed;
+    }
+    if (typeof subject !== 'string' || subject === '') throw invalid();
     const auth: AuthInfo = { subject, scopes: scopesOf(claims), claims };
     (c as unknown as Context<{ vars: { auth: AuthInfo } }>).set('auth', auth);
     return next();

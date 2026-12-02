@@ -17,6 +17,8 @@ function token(claims: Record<string, unknown>, secret = env.JWT_SECRET): Promis
 
 function request(path: string, init: RequestInit & { bearer?: string } = {}): Request {
   const headers = new Headers(init.headers);
+  // Cloudflare's edge sets the visitor's address on every request; the API limit counts by it.
+  if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', '203.0.113.7');
   if (init.bearer) headers.set('authorization', `Bearer ${init.bearer}`);
   return new Request(`https://api.example.com${path}`, { ...init, headers });
 }
@@ -100,6 +102,34 @@ describe('example API in workerd', () => {
 
     expect((await worker.fetch(request('/v1/files/absent.txt', { bearer }))).status).toBe(404);
     expect((await worker.fetch(request('/v1/files/Bad%20Name', { bearer }))).status).toBe(400);
+    // An encoded slash cannot make a parameter reach outside its place.
+    expect((await worker.fetch(request('/v1/files/..%2Fsecret', { bearer }))).status).toBe(404);
+  });
+
+  it('bounds a body sent without a declared length', async () => {
+    const bearer = await token({ sub: 'u4', scope: 'files:write' });
+    const streamed = (bytes: number) =>
+      request('/v1/files/big.bin', {
+        method: 'PUT',
+        bearer,
+        body: new ReadableStream({
+          start(controller) {
+            for (let sent = 0; sent < bytes; sent += 64 * 1024) {
+              controller.enqueue(new Uint8Array(Math.min(64 * 1024, bytes - sent)));
+            }
+            controller.close();
+          },
+        }),
+        duplex: 'half',
+      } as RequestInit & { bearer: string });
+    expect((await worker.fetch(streamed(256 * 1024))).status).toBe(204);
+    expect((await worker.fetch(streamed(256 * 1024 + 1))).status).toBe(413);
+  });
+
+  it('refuses API requests that arrive without a client address', async () => {
+    const anonymous = request('/v1/me');
+    anonymous.headers.delete('cf-connecting-ip');
+    expect((await worker.fetch(anonymous)).status).toBe(503);
   });
 
   it('counts exactly in the Durable Object limiter', async () => {

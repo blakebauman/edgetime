@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createLogger, type LogRecord } from '../src/index.ts';
+import { createLogger, type LogRecord, scrubSecrets } from '../src/index.ts';
 
 function capture(options: Parameters<typeof createLogger>[0] = {}) {
   const records: LogRecord[] = [];
@@ -146,4 +146,42 @@ test('records are bounded against cycles, size and unusual values', () => {
   for (let i = 0; i < 5000; i++) wide[`k${i}`] = { i };
   logger.info('wide', { wide });
   assert.ok(JSON.stringify(records[1]).includes('[truncated]'));
+});
+
+test('secrets inside values and the message are scrubbed', () => {
+  const { logger, records } = capture();
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl';
+  const failure = new Error(
+    `upstream rejected Bearer ${jwt} for https://u:p@api.example.test/x?key=1`,
+  );
+  logger.error(`call to https://api.example.test/a?token=abc#t failed`, {
+    error: failure,
+    note: `sent Basic dXNlcjpwYXNz and ${jwt}`,
+  });
+  const line = JSON.stringify(records[0]);
+  for (const secret of [jwt, 'u:p@', 'key=1', 'token=abc', '#t', 'dXNlcjpwYXNz']) {
+    assert.ok(!line.includes(secret), secret);
+  }
+  assert.equal(records[0]?.message, 'call to https://api.example.test/a?[redacted] failed');
+
+  // Prose after the scheme names, and URLs without credentials, are left alone.
+  assert.equal(scrubSecrets('Bearer token missing'), 'Bearer token missing');
+  assert.equal(
+    scrubSecrets('GET https://api.example.test/p failed'),
+    'GET https://api.example.test/p failed',
+  );
+
+  const raw = capture({ scrub: false });
+  raw.logger.info('https://api.example.test/a?token=abc');
+  assert.equal(raw.records[0]?.message, 'https://api.example.test/a?token=abc');
+  assert.throws(() => createLogger({ scrub: 'yes' as never }), TypeError);
+});
+
+test('scrubbing stays linear on adversarial input', () => {
+  for (const unit of ['Bearer ', 'http://', 'https://a@', 'eyJaaaa.', 'Basic a']) {
+    const text = unit.repeat(10_000);
+    const started = performance.now();
+    scrubSecrets(text);
+    assert.ok(performance.now() - started < 200, unit);
+  }
 });

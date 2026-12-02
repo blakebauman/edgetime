@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { errorHandler } from '@edgetime/http';
 import { Router } from '@edgetime/router';
 import { SignJWT } from 'jose';
-import { seal, unauthorized, unseal } from '../src/index.ts';
-import { createJwtVerifier } from '../src/jwt.ts';
+import { requireScopes, seal, unauthorized, unseal } from '../src/index.ts';
+import { createJwtVerifier, jwtAuth } from '../src/jwt.ts';
 import { createSessionCodec } from '../src/session.ts';
 
 const SECRET = 'k'.repeat(32);
@@ -62,4 +62,71 @@ test('a token has one accepted spelling: unused trailing bits are refused', asyn
   const session = await codec.seal({ a: 1 });
   assert.deepEqual(await codec.open(session), { a: 1 });
   assert.equal(await codec.open(next(session)), undefined);
+});
+
+test('maxTokenAge refuses old tokens and is checked when the verifier is built', async () => {
+  const verify = createJwtVerifier({
+    keys: { secret: SECRET },
+    issuer: 'https://issuer.test',
+    audience: 'api',
+    maxTokenAge: '1m',
+  });
+  const sign = (issuedAt?: number) => {
+    const jwt = new SignJWT({ sub: 'u1' })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuer('https://issuer.test')
+      .setAudience('api')
+      .setExpirationTime('1h');
+    if (issuedAt !== undefined) jwt.setIssuedAt(issuedAt);
+    return jwt.sign(new TextEncoder().encode(SECRET));
+  };
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal((await verify(await sign(now))).sub, 'u1');
+  await assert.rejects(verify(await sign(now - 3600)), { status: 401 });
+  // Without `iat` the age cannot be judged.
+  await assert.rejects(verify(await sign()), { status: 401 });
+  for (const bad of [0, -5, Number.NaN, '', 'soon', '1 fortnight']) {
+    assert.throws(
+      () =>
+        createJwtVerifier({
+          keys: { secret: SECRET },
+          issuer: 'https://issuer.test',
+          audience: 'api',
+          maxTokenAge: bad,
+        }),
+      TypeError,
+      String(bad),
+    );
+  }
+});
+
+test('jwtAuth callbacks that throw fail closed', async () => {
+  const boom = () => {
+    throw new Error('callback failed');
+  };
+  const verify = createJwtVerifier({ keys: { secret: SECRET }, issuer: 'i', audience: 'a' });
+  const token = await new SignJWT({ sub: 'u1' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuer('i')
+    .setAudience('a')
+    .setExpirationTime('1h')
+    .sign(new TextEncoder().encode(SECRET));
+  const status = async (options: Parameters<typeof jwtAuth>[0]) => {
+    const app = new Router().use(jwtAuth(options)).get('/', (c) => c.text('ok'));
+    app.onError(errorHandler());
+    const request = new Request('http://x/', { headers: { authorization: `Bearer ${token}` } });
+    return (await app.fetch(request)).status;
+  };
+  assert.equal(await status({ verifier: () => verify }), 200);
+  assert.equal(await status({ verifier: () => verify, token: boom }), 401);
+  assert.equal(await status({ verifier: () => verify, subject: boom }), 401);
+  assert.equal(await status({ verifier: boom }), 503);
+  assert.equal(await status({ verifier: () => undefined as never }), 503);
+});
+
+test('requireScopes refuses names that are not scope tokens', () => {
+  for (const bad of ['', 'a b', 'quo"te', 'back\\slash', 5 as never]) {
+    assert.throws(() => requireScopes(bad), TypeError, String(bad));
+  }
+  assert.doesNotThrow(() => requireScopes('files:write', 'https://api.example/read'));
 });

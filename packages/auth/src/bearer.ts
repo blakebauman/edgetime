@@ -94,6 +94,12 @@ export function scopesOf(claims: Readonly<Record<string, unknown>>): string[] {
  * authenticated the request and 403 with an `insufficient_scope` challenge otherwise.
  */
 export function requireScopes(...required: string[]): Middleware<{ vars: { auth: AuthInfo } }> {
+  // A scope is a token from RFC 6749: printable ASCII except space, `"` and `\`.
+  for (const scope of required) {
+    if (typeof scope !== 'string' || !/^[\x21\x23-\x5b\x5d-\x7e]+$/.test(scope)) {
+      throw new TypeError(`requireScopes takes scope names, received ${JSON.stringify(scope)}`);
+    }
+  }
   return (c, next) => {
     const auth = c.get('auth') as AuthInfo | undefined;
     if (!auth) throw unauthorized();

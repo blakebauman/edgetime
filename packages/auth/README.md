@@ -42,22 +42,29 @@ outage at the issuer does not tell clients their tokens are bad. Creating a veri
 | `keys` | required | `{ jwksUrl }` (https, or http on localhost), `{ secret }`, `{ key }` or a jose key resolver. Never taken from the token. A resolver that throws counts as an outage (`503`); to refuse a token whose key it does not know, throw jose's `JWKSNoMatchingKey`. |
 | `issuer`, `audience` | required | Expected `iss` and `aud`. |
 | `algorithms` | `HS256` for a secret; otherwise `RS256`, `ES256`, `EdDSA` | Accepted signature algorithms. |
-| `typ` | any | Expected `typ` header, such as `at+jwt`. |
+| `typ` | any | Expected `typ` header. Set `at+jwt` when the issuer marks access tokens that way (RFC 9068), so an ID token from the same issuer cannot stand in for one. |
 | `requiredClaims` | `exp`, `sub` | Further claims that must be present. |
 | `clockTolerance` | `5` | Allowed clock skew in seconds. |
 | `maxTokenLength` | `8192` | Longer tokens are refused before parsing. |
+| `maxTokenAge` | none | The oldest token accepted, from its `iat`: seconds, or a duration such as `'1h'` or `'30 minutes'`. When set, `iat` is required. A value jose would not understand throws when the verifier is built. |
 
 `jwtAuth({ verifier, token?, challenge?, subject? })` reads the token from `Authorization: Bearer`
 (or from `token(c)`), verifies it and stores `{ subject, scopes, claims }` as the `auth` var. A
 missing or invalid token gets `401` with a `WWW-Authenticate` challenge. The subject is the `sub`
 claim unless `subject(claims)` picks another; an empty one is refused.
 
+Its callbacks fail closed. A `token` or `subject` function that throws answers `401`, and a
+`verifier` function that throws or returns no verifier answers `503`, unless the callback threw
+an `HttpError` of its own.
+
 A JWT or session token is accepted in one spelling only. A copy that differs just in the unused
 trailing bits of a base64url part is refused, so tokens can safely be compared or revoked by
 their text.
 
 `requireScopes(...scopes)` answers `403` with an `insufficient_scope` challenge unless the caller
-holds every scope. Scopes come from the `scope` or `scp` claim.
+holds every scope. Scopes come from the `scope` or `scp` claim. Each name must be a scope token
+(printable ASCII without spaces, quotes or backslashes), or it throws when the middleware is
+made.
 
 ## OAuth resource server
 

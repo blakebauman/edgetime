@@ -260,15 +260,38 @@ function publicOrigin(origin: string): string {
   return url.origin;
 }
 
+/** A Node request listener that can also report when its work has finished. */
+export interface Listener {
+  (incoming: IncomingMessage, outgoing: ServerResponse): void;
+  /**
+   * Stops connections from being reused, then waits until no request is being handled and no
+   * `waitUntil` work is pending. Resolves to `true` once that happens, or `false` when `timeout`
+   * milliseconds (10 000 by default) pass first. Call it after the server stops accepting
+   * connections.
+   */
+  drain(timeout?: number): Promise<boolean>;
+}
+
+/** The longest drain or server timeout accepted: a day. */
+const MAX_WAIT_MS = 86_400_000;
+
+function assertWait(name: string, value: unknown, allowZero: boolean): void {
+  const ok =
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    (allowZero ? value >= 0 : value > 0) &&
+    value <= MAX_WAIT_MS;
+  if (!ok) {
+    throw new RangeError(`${name} must be a whole number of milliseconds, at most a day`);
+  }
+}
+
 /**
  * Adapts a fetch handler, such as `router.fetch`, to Node's `(request, response)` listener, for
  * `node:http`, `node:https` and the HTTP/2 compatibility API. A handler that throws is answered
  * with a plain 500.
  */
-export function createListener<E>(
-  handler: FetchHandler<E>,
-  options: ListenerOptions<E>,
-): (incoming: IncomingMessage, outgoing: ServerResponse) => void {
+export function createListener<E>(handler: FetchHandler<E>, options: ListenerOptions<E>): Listener {
   if (typeof handler !== 'function') throw new TypeError('The handler must be a function');
   if (options.onError !== undefined && typeof options.onError !== 'function') {
     throw new TypeError('onError must be a function');
@@ -285,15 +308,30 @@ export function createListener<E>(
       // Nothing more useful can be done with it.
     }
   };
+  // In-flight requests and background work, so a shutdown can wait for both.
+  let active = 0;
+  const pending = new Set<Promise<unknown>>();
+  let draining = false;
+  const waiters = new Set<() => void>();
+  const settle = (): void => {
+    if (active === 0 && pending.size === 0) for (const wake of waiters) wake();
+  };
   const ctx: NodeContext = {
     waitUntil(promise) {
-      Promise.resolve(promise).catch(report);
+      const tracked = Promise.resolve(promise)
+        .catch(report)
+        .finally(() => {
+          pending.delete(tracked);
+          settle();
+        });
+      pending.add(tracked);
     },
   };
 
   const origin = options.origin === undefined ? undefined : publicOrigin(options.origin);
 
-  return (incoming, outgoing) => {
+  const listener = (incoming: IncomingMessage, outgoing: ServerResponse): void => {
+    active++;
     void (async () => {
       let request: Request;
       try {
@@ -312,6 +350,8 @@ export function createListener<E>(
       closeWhenAnswered(incoming, outgoing);
       try {
         const response = await handler(request, options.env, ctx);
+        // While draining, every HTTP/1 response closes its connection, so no request follows.
+        if (draining && incoming.httpVersionMajor < 2) outgoing.setHeader('connection', 'close');
         await sendResponse(response, outgoing);
         await discardBody(request, incoming);
       } catch (error) {
@@ -332,8 +372,27 @@ export function createListener<E>(
           outgoing.end('Internal Server Error');
         }
       }
-    })();
+    })().finally(() => {
+      active--;
+      settle();
+    });
   };
+  listener.drain = (timeout = 10_000): Promise<boolean> => {
+    assertWait('Drain timeout', timeout, false);
+    draining = true;
+    if (active === 0 && pending.size === 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const done = (drained: boolean): void => {
+        clearTimeout(timer);
+        waiters.delete(wake);
+        resolve(drained);
+      };
+      const wake = (): void => done(true);
+      const timer = setTimeout(() => done(false), timeout);
+      waiters.add(wake);
+    });
+  };
+  return listener;
 }
 
 export interface ServeOptions<E> extends ListenerOptions<E> {
@@ -341,11 +400,60 @@ export interface ServeOptions<E> extends ListenerOptions<E> {
   port?: number;
   /** Defaults to all interfaces. */
   hostname?: string;
+  /** Milliseconds to receive a whole request. Defaults to Node's 300 000; 0 turns it off. */
+  requestTimeout?: number;
+  /** Milliseconds to receive the request headers. Defaults to Node's 60 000. */
+  headersTimeout?: number;
+  /** Milliseconds an idle keep-alive connection stays open. Defaults to Node's 5 000. */
+  keepAliveTimeout?: number;
+  /** Largest request header block, in bytes. Defaults to Node's 16 KiB. */
+  maxHeaderSize?: number;
 }
 
+/** A listening server that can shut down without cutting off requests. */
+export type ServedServer = Server & {
+  /**
+   * Stops accepting connections, lets requests in progress and their `waitUntil` work finish,
+   * then closes every connection. Connections still busy after `timeout` milliseconds (10 000 by
+   * default) are closed anyway. Resolves to `true` when everything finished in time.
+   */
+  shutdown(options?: { timeout?: number }): Promise<boolean>;
+};
+
 /** Starts an HTTP server for a fetch handler and resolves once it is listening. */
-export function serve<E>(handler: FetchHandler<E>, options: ServeOptions<E>): Promise<Server> {
-  const server = createServer(createListener(handler, options));
+export function serve<E>(
+  handler: FetchHandler<E>,
+  options: ServeOptions<E>,
+): Promise<ServedServer> {
+  const settings: Record<string, number> = {};
+  for (const name of ['requestTimeout', 'headersTimeout', 'keepAliveTimeout'] as const) {
+    const value = options[name];
+    if (value === undefined) continue;
+    assertWait(name, value, name === 'requestTimeout');
+    settings[name] = value;
+  }
+  if (options.maxHeaderSize !== undefined) {
+    const size = options.maxHeaderSize;
+    if (!Number.isInteger(size) || size < 1024 || size > 1024 * 1024) {
+      throw new RangeError('maxHeaderSize must be a whole number of bytes, from 1 KiB to 1 MiB');
+    }
+    settings.maxHeaderSize = size;
+  }
+  const listener = createListener(handler, options);
+  const server = createServer(settings, listener) as ServedServer;
+  if (settings.keepAliveTimeout !== undefined) server.keepAliveTimeout = settings.keepAliveTimeout;
+  server.shutdown = async ({ timeout = 10_000 } = {}) => {
+    assertWait('Shutdown timeout', timeout, false);
+    const closed = new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    server.closeIdleConnections();
+    const drained = await listener.drain(timeout);
+    // Every request has finished, or ran out of time: no connection is worth keeping now.
+    server.closeAllConnections();
+    await closed;
+    return drained;
+  };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(options.port ?? 3000, options.hostname, () => {

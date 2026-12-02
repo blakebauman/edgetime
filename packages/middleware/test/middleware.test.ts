@@ -67,7 +67,14 @@ test('accessLog records status and level, without the query string', async () =>
 
 test('cors answers preflight and decorates responses for allowed origins only', async () => {
   const app = new Router()
-    .use(cors({ origin: ['https://app.example.test'], credentials: true, exposeHeaders: ['etag'] }))
+    .use(
+      cors({
+        origin: ['https://app.example.test'],
+        credentials: true,
+        allowHeaders: ['content-type'],
+        exposeHeaders: ['etag'],
+      }),
+    )
     .get('/data', (c) => c.json({}))
     .onError(errorHandler());
 
@@ -99,6 +106,8 @@ test('cors answers preflight and decorates responses for allowed origins only', 
   assert.equal(missing.headers.get('access-control-allow-origin'), 'https://app.example.test');
 
   assert.throws(() => cors({ origin: '*', credentials: true }), TypeError);
+  // A credentialed caller is never granted whatever headers it asks for.
+  assert.throws(() => cors({ origin: 'https://app.example.test', credentials: true }), TypeError);
 });
 
 test('secureHeaders applies defaults without overriding the handler', async () => {
@@ -145,6 +154,35 @@ test('bodyLimit rejects an oversized declared length', async () => {
   assert.equal((await post('9')).status, 413);
 });
 
+test('bodyLimit bounds a body without a declared length, however it is read', async () => {
+  const app = new Router()
+    .use(bodyLimit(8))
+    .post('/buffer', async (c) => c.text(String((await c.req.arrayBuffer()).byteLength)))
+    .post('/json', async (c) => c.json(await c.req.json()))
+    .post('/ignore', (c) => c.text('ok'))
+    .onError(errorHandler());
+  const streamed = (text: string): RequestInit =>
+    ({
+      method: 'POST',
+      duplex: 'half',
+      body: new ReadableStream({
+        start(controller) {
+          // Split, so the limit is crossed part-way through the stream.
+          for (const part of [text.slice(0, 4), text.slice(4)]) {
+            controller.enqueue(new TextEncoder().encode(part));
+          }
+          controller.close();
+        },
+      }),
+    }) as RequestInit;
+  assert.equal(await (await send(app, '/buffer', streamed('12345678'))).text(), '8');
+  assert.equal((await send(app, '/buffer', streamed('123456789'))).status, 413);
+  assert.equal((await send(app, '/json', streamed('"a long string"'))).status, 413);
+  assert.equal((await send(app, '/json', streamed('[1,2]'))).status, 200);
+  // A handler that never reads the body is not affected.
+  assert.equal((await send(app, '/ignore', streamed('123456789'))).status, 200);
+});
+
 test('rateLimit answers 429 with Retry-After and skips when no limiter is bound', async () => {
   type App = { env: { LIMITER?: RateLimiter } };
   const app = new Router<App>()
@@ -172,8 +210,30 @@ test('rateLimit answers 429 with Retry-After and skips when no limiter is bound'
     )
     .get('/a', (c) => c.text('a'))
     .onError(errorHandler());
-  assert.equal((await send(strict, '/a', {}, {})).status, 503);
-  assert.equal((await send(strict, '/a', {}, env)).status, 200);
+  const fromClient = { headers: { 'x-client-ip': '203.0.113.7' } };
+  assert.equal((await send(strict, '/a', fromClient, {})).status, 503);
+  assert.equal((await send(strict, '/a', fromClient, env)).status, 200);
+  // Without the address the request is refused rather than counted in a bucket every such
+  // request would share, unless the application chooses to let it through.
+  assert.equal((await send(strict, '/a', {}, env)).status, 503);
+  const lenient = new Router<App>()
+    .use(
+      rateLimit<App>({
+        limiter: (c) => c.env.LIMITER,
+        key: (c) => clientAddress(c.req, 'x-client-ip'),
+        onMissingKey: 'skip',
+      }),
+    )
+    .get('/a', (c) => c.text('a'));
+  assert.equal((await send(lenient, '/a', {}, env)).status, 200);
+  assert.throws(
+    () => rateLimit({ limiter: () => undefined, key: () => 'k', onMissingKey: 'share' as never }),
+    TypeError,
+  );
+  assert.equal(
+    clientAddress(new Request('http://x/', { headers: { 'x-client-ip': '' } }), 'x-client-ip'),
+    undefined,
+  );
 
   await assert.rejects(
     enforceRateLimit(env.LIMITER, '/a', { detail: 'Too many forms', retryAfter: 5 }),

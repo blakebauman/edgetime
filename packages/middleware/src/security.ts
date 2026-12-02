@@ -9,7 +9,11 @@ export interface CorsOptions {
   origin: '*' | string | readonly string[] | ((origin: string) => boolean);
   /** Methods allowed in preflight. Defaults to the common set. */
   methods?: readonly string[];
-  /** Request headers allowed in preflight. Defaults to echoing what the browser asks for. */
+  /**
+   * Request headers allowed in preflight. Without credentials it defaults to echoing what the
+   * browser asks for; with `credentials` it is required, so a credentialed caller is never
+   * granted every header it names.
+   */
   allowHeaders?: readonly string[];
   /** Response headers scripts may read. */
   exposeHeaders?: readonly string[];
@@ -59,6 +63,9 @@ export function cors(options: CorsOptions): Middleware {
   if (origin === '*' && options.credentials) {
     throw new TypeError('CORS credentials cannot be combined with origin "*"');
   }
+  if (options.credentials && options.allowHeaders === undefined) {
+    throw new TypeError('CORS credentials need an explicit allowHeaders list');
+  }
   if (typeof origin !== 'function' && origin !== '*') {
     if (typeof origin === 'string') assertOrigin(origin);
     else if (Array.isArray(origin)) origin.forEach(assertOrigin);
@@ -75,7 +82,14 @@ export function cors(options: CorsOptions): Middleware {
   const allows =
     typeof origin === 'function'
       ? // Only a plain `true` allows: a promise, as an async predicate returns, is not a yes.
-        (value: string) => (origin(value) as unknown) === true
+        // One that throws allows nothing either.
+        (value: string) => {
+          try {
+            return (origin(value) as unknown) === true;
+          } catch {
+            return false;
+          }
+        }
       : origin === '*'
         ? () => true
         : typeof origin === 'string'
@@ -130,7 +144,10 @@ export function cors(options: CorsOptions): Middleware {
   };
 }
 
-/** Header defaults suited to an API or an app that frames nothing and is framed by nothing. */
+/**
+ * Header defaults suited to an API that frames nothing and is framed by nothing. An application
+ * that serves HTML replaces `content-security-policy` with a policy for its pages.
+ */
 export const SECURE_HEADER_DEFAULTS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
@@ -139,6 +156,8 @@ export const SECURE_HEADER_DEFAULTS: Readonly<Record<string, string>> = {
   'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  // An API response is data, never a document: nothing in it may load or frame anything.
+  'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
 };
 
 /**
@@ -195,18 +214,37 @@ export function sameOrigin(options: SameOriginOptions = {}): Middleware {
 }
 
 /**
- * Rejects requests whose declared `Content-Length` exceeds `maxBytes`, before any handler runs.
- * Bodies without a declared length are bounded when read, by the readers in `@edgetime/http`.
+ * Caps the request body at `maxBytes` for everything after it: the readers in `@edgetime/http`,
+ * `c.req.json()`, `c.req.formData()` or a body passed on to `fetch()`. A declared
+ * `Content-Length` over the limit is refused with 413 before any handler runs. A body without a
+ * usable declared length is counted as it is read, and reading fails with the same 413 once it
+ * passes the limit.
  */
 export function bodyLimit(maxBytes: number): Middleware {
   if (typeof maxBytes !== 'number' || !(maxBytes >= 0)) {
     throw new RangeError('Body limit must be a non-negative number');
   }
+  const tooLarge = (): HttpError =>
+    new HttpError(413, { detail: `Body exceeds the ${maxBytes} byte limit` });
   return (c, next) => {
     const declared = c.header('content-length');
-    if (declared !== null && Number(declared) > maxBytes) {
-      throw new HttpError(413, { detail: `Body exceeds the ${maxBytes} byte limit` });
-    }
+    const length = declared === null ? Number.NaN : Number(declared);
+    if (length > maxBytes) throw tooLarge();
+    // The server frames a body by its declared length, so only an undeclared one needs counting.
+    const body = c.req.body;
+    if (body === null || (declared !== null && /^\d+$/.test(declared.trim()))) return next();
+    let seen = 0;
+    const counted = body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          seen += chunk.byteLength;
+          if (seen > maxBytes) controller.error(tooLarge());
+          else controller.enqueue(chunk);
+        },
+      }),
+    );
+    const init: RequestInit & { duplex?: 'half' } = { body: counted, duplex: 'half' };
+    c.replaceRequest(new Request(c.req, init));
     return next();
   };
 }

@@ -16,6 +16,96 @@ function quiet<R>(call: () => R): R | undefined {
   }
 }
 
+/** The longest timeout accepted, a day; anything longer is a mistake rather than a deadline. */
+const MAX_TIMEOUT_MS = 86_400_000;
+
+/** Thrown when a call does not settle within its timeout. */
+export class TimeoutError extends Error {
+  readonly timeout: number;
+
+  constructor(timeout: number) {
+    super(`Timed out after ${timeout} ms`);
+    this.name = 'TimeoutError';
+    this.timeout = timeout;
+  }
+}
+
+function assertTimeout(ms: unknown): void {
+  if (!(typeof ms === 'number' && ms > 0 && ms <= MAX_TIMEOUT_MS)) {
+    throw new RangeError('Timeout must be a number of milliseconds, above 0 and at most a day');
+  }
+}
+
+export interface TimeoutOptions {
+  /** Aborting it settles the call at once with the abort reason. */
+  signal?: AbortSignal | undefined;
+}
+
+/**
+ * Settles with `call`'s result, or rejects with a {@link TimeoutError} once `ms` milliseconds
+ * pass. `call` receives a signal that aborts at that point, so it can stop its own work; a call
+ * that ignores the signal keeps running, but its result is no longer waited for.
+ */
+export function withTimeout<T>(
+  call: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  options: TimeoutOptions = {},
+): Promise<T> {
+  assertTimeout(ms);
+  if (typeof call !== 'function') throw new TypeError('withTimeout needs a function to call');
+  const outer = options.signal;
+  return new Promise<T>((resolve, reject) => {
+    if (outer?.aborted) {
+      reject(outer.reason);
+      return;
+    }
+    const controller = new AbortController();
+    const finish = (): void => {
+      clearTimeout(timer);
+      outer?.removeEventListener('abort', aborted);
+    };
+    const timer = setTimeout(() => {
+      finish();
+      const error = new TimeoutError(ms);
+      controller.abort(error);
+      reject(error);
+    }, ms);
+    const aborted = (): void => {
+      finish();
+      controller.abort(outer?.reason);
+      reject(outer?.reason);
+    };
+    outer?.addEventListener('abort', aborted, { once: true });
+    let result: Promise<T>;
+    try {
+      result = call(controller.signal);
+    } catch (error) {
+      finish();
+      reject(error);
+      return;
+    }
+    Promise.resolve(result).then(
+      (value) => {
+        finish();
+        resolve(value);
+      },
+      (error: unknown) => {
+        finish();
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Runs one step, bounded by `timeout` when one is set. */
+function bounded<T>(
+  call: (signal: AbortSignal | undefined) => Promise<T>,
+  timeout: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  return timeout === undefined ? call(signal) : withTimeout(call, timeout, { signal });
+}
+
 export interface BackoffOptions {
   /** Delay before the first retry, in seconds. Defaults to 30. */
   base?: number;
@@ -81,6 +171,11 @@ export interface RetryOptions {
   retryable?: (error: unknown, attempt: number) => boolean;
   /** Stops waiting and retrying when aborted; the abort reason is thrown. */
   signal?: AbortSignal;
+  /**
+   * Milliseconds each attempt may take. An attempt that runs longer fails with a
+   * {@link TimeoutError}, which is retried like any other failure, and its signal is aborted.
+   */
+  timeout?: number;
   /** Replaces the timer, for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -112,10 +207,11 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
  * failure is thrown. Only retry operations that are safe to repeat.
  */
 export async function retry<T>(
-  operation: (attempt: number) => Promise<T>,
+  operation: (attempt: number, signal?: AbortSignal) => Promise<T>,
   options: RetryOptions = {},
 ): Promise<T> {
   const attempts = options.attempts ?? 3;
+  if (options.timeout !== undefined) assertTimeout(options.timeout);
   if (!Number.isInteger(attempts) || attempts < 1) {
     throw new RangeError('Attempts must be a whole number, 1 or more');
   }
@@ -128,7 +224,8 @@ export async function retry<T>(
   for (let attempt = 1; ; attempt++) {
     options.signal?.throwIfAborted();
     try {
-      return await operation(attempt);
+      const current = attempt;
+      return await bounded((signal) => operation(current, signal), options.timeout, options.signal);
     } catch (error) {
       if (attempt >= attempts) throw error;
       // A failing predicate must not replace the failure it was asked about, and one that
@@ -163,6 +260,11 @@ export type Optional<T> = T | false | null | undefined;
 export interface FirstAvailableOptions {
   /** Called for each source that throws, with its position in the list. */
   onError?: (error: unknown, index: number) => void;
+  /**
+   * Milliseconds each source may take. One that runs longer counts as failed with a
+   * {@link TimeoutError}, and the next source is tried.
+   */
+  timeout?: number;
 }
 
 /**
@@ -181,16 +283,17 @@ export interface FirstAvailableOptions {
  * ```
  */
 export async function firstAvailable<T>(
-  sources: readonly Optional<() => Promise<T | null | undefined>>[],
+  sources: readonly Optional<(signal?: AbortSignal) => Promise<T | null | undefined>>[],
   options: FirstAvailableOptions = {},
 ): Promise<T | undefined> {
+  if (options.timeout !== undefined) assertTimeout(options.timeout);
   let failed = false;
   let failure: unknown;
   for (let index = 0; index < sources.length; index++) {
     const source = sources[index];
     if (!source) continue;
     try {
-      const value = await source();
+      const value = await bounded(source, options.timeout, undefined);
       if (value != null) return value;
     } catch (error) {
       if (!failed) failure = error;
@@ -211,6 +314,11 @@ export interface WriteAllOptions {
    * Without it the returned promise waits for them.
    */
   waitUntil?: (promise: Promise<unknown>) => void;
+  /**
+   * Milliseconds each write may take. A primary write that runs longer fails the call with a
+   * {@link TimeoutError}; a replica write that does is reported like any other failure.
+   */
+  timeout?: number;
 }
 
 /**
@@ -226,22 +334,24 @@ export interface WriteAllOptions {
  * `waitUntil`.
  */
 export async function writeAll(
-  writes: readonly Optional<() => Promise<unknown>>[],
+  writes: readonly Optional<(signal?: AbortSignal) => Promise<unknown>>[],
   options: WriteAllOptions = {},
 ): Promise<number> {
-  const active: [index: number, write: () => Promise<unknown>][] = [];
+  const { timeout } = options;
+  if (timeout !== undefined) assertTimeout(timeout);
+  const active: [index: number, write: (signal?: AbortSignal) => Promise<unknown>][] = [];
   writes.forEach((write, index) => {
     if (write) active.push([index, write]);
   });
   const primary = active.shift();
   if (!primary) throw new TypeError('writeAll needs at least one write');
-  await primary[1]();
+  await bounded(primary[1], timeout, undefined);
 
   let failures = 0;
   const replicas = Promise.all(
     active.map(async ([index, write]) => {
       try {
-        await write();
+        await bounded(write, timeout, undefined);
       } catch (error) {
         failures++;
         // A failing reporter must not turn into an unhandled rejection.

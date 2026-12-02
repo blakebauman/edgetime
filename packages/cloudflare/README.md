@@ -114,9 +114,11 @@ router.use(
 
 ## Request metadata
 
-`connectingIp(request)` returns the visitor's address from `CF-Connecting-IP`, or `unknown` for
-local and internal requests. Use it as a rate-limit key:
-`rateLimit({ limiter, key: (c) => connectingIp(c.req) })`.
+`connectingIp(request)` returns the visitor's address from `CF-Connecting-IP`, or `undefined` for
+requests that did not come through Cloudflare's edge, such as service-binding calls and local
+runs. Use it as a rate-limit key: `rateLimit({ limiter, key: (c) => connectingIp(c.req) })`.
+`rateLimit` refuses a request without an address unless told to skip it with
+`onMissingKey: 'skip'`.
 
 ## Strict rate limiter
 

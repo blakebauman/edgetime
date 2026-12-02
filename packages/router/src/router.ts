@@ -229,6 +229,19 @@ function decode(value: string): string {
   }
 }
 
+/**
+ * Whether a decoded parameter could step outside the place it names when used as a file or
+ * storage key: an encoded `/` in a `:name`, a `.` or `..` segment, a backslash or a NUL.
+ */
+function unsafeParam(value: string, wildcard: boolean): boolean {
+  if (value.includes('\\') || value.includes('\0')) return true;
+  if (!wildcard) return value.includes('/') || value === '.' || value === '..';
+  for (const segment of value.split('/')) {
+    if (segment === '.' || segment === '..') return true;
+  }
+  return false;
+}
+
 function pick(endpoint: Endpoint, method: string): Route | undefined {
   return (
     endpoint.get(method) ??
@@ -243,6 +256,17 @@ function pick(endpoint: Endpoint, method: string): Route | undefined {
  * application has and nothing more.
  */
 export type Extension<T extends AppTypes = AppTypes> = (router: Router<T>) => void;
+
+export interface RouterOptions {
+  /**
+   * Refuses, with 404, a request whose decoded parameter holds an encoded `/` (in a `:name`), a
+   * `.` or `..` segment, a backslash or a NUL, so a parameter used as a key cannot name a path
+   * outside its place. Defaults to `true`. Set `false` for routes whose parameters legitimately
+   * carry encoded slashes, and validate them yourself. The setting of the router that serves the
+   * request applies, including to routes it mounted.
+   */
+  strictParams?: boolean;
+}
 
 /**
  * `unknown` when an application of type `T` has the `env` and `vars` an extension written for `X`
@@ -270,6 +294,13 @@ export class Router<T extends AppTypes = AppTypes> {
   #onError: ErrorHandler<T> | undefined;
   /** Async extensions that were refused and have not finished yet. */
   #closed = 0;
+  readonly #strictParams: boolean;
+
+  constructor(options: RouterOptions = {}) {
+    const strict = options.strictParams ?? true;
+    if (typeof strict !== 'boolean') throw new TypeError('strictParams must be a boolean');
+    this.#strictParams = strict;
+  }
 
   /**
    * Handles a request. It is bound, so `export default { fetch: router.fetch }` and
@@ -494,12 +525,28 @@ export class Router<T extends AppTypes = AppTypes> {
       search(this.#root, path === '/' ? [] : path.slice(1).split('/'), 0, method, values, allowed);
 
     if (route) {
+      let unsafe = false;
       if (values.length > 0) {
         const params: Record<string, string> = {};
-        for (let i = 0; i < values.length; i++) params[route.names[i]!] = decode(values[i]!);
+        for (let i = 0; i < values.length; i++) {
+          const name = route.names[i]!;
+          const raw = values[i]!;
+          const value = decode(raw);
+          // Only decoding can produce what the check looks for; the URL parser removes the rest.
+          if (this.#strictParams && value !== raw && unsafeParam(value, name === '*')) {
+            unsafe = true;
+          }
+          params[name] = value;
+        }
         c.params = params;
       }
-      for (const handler of route.handlers) stack.push(handler);
+      if (unsafe) {
+        stack.push(() => {
+          throw new RouteError(404);
+        });
+      } else {
+        for (const handler of route.handlers) stack.push(handler);
+      }
     } else {
       stack.push(() => unmatched(method, this.#literals.get(path), allowed));
     }

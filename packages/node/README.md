@@ -26,6 +26,27 @@ The handler receives `(request, env, ctx)`. `env` is the value you pass in the o
 | `hostname` | all interfaces | The address to listen on. |
 | `origin` | from the connection and `Host` | The public origin, such as `https://api.example.com`. Set it behind a proxy that terminates TLS, so `request.url` is correct. Anything but an http(s) origin without a path throws at start-up. |
 | `onError` | none | Called when the handler throws, a response cannot be sent or background work fails. It may be async; if it throws or rejects, the server carries on. |
+| `requestTimeout` | Node's 300 000 | Milliseconds to receive a whole request; `0` turns it off. |
+| `headersTimeout` | Node's 60 000 | Milliseconds to receive the request headers. |
+| `keepAliveTimeout` | Node's 5 000 | Milliseconds an idle keep-alive connection stays open. |
+| `maxHeaderSize` | Node's 16 KiB | Largest request header block, from 1 KiB to 1 MiB. |
+
+The timeouts are whole milliseconds up to a day; any other value throws at start-up.
+
+## Shutting down
+
+`serve()` resolves to the `Server` with one more method. `server.shutdown({ timeout? })` stops
+accepting connections, closes idle keep-alive connections, and lets requests in progress and their
+`waitUntil` work finish. While it waits, each HTTP/1 response is sent with `Connection: close`.
+After `timeout` milliseconds (10 000 by default) the remaining connections are closed anyway. It
+resolves to `true` when everything finished in time.
+
+```ts
+process.once('SIGTERM', async () => {
+  const drained = await server.shutdown({ timeout: 10_000 });
+  process.exit(drained ? 0 : 1);
+});
+```
 
 ## Behaviour
 
@@ -61,7 +82,9 @@ The handler receives `(request, env, ctx)`. `env` is the value you pass in the o
 ## Other servers
 
 `createListener(handler, { env, origin?, onError? })` returns a `(request, response)` listener for
-`node:https` or the HTTP/2 compatibility API. `toRequest(incoming, origin?)` and
+`node:https` or the HTTP/2 compatibility API. Its `drain(timeout?)` method does the waiting part
+of a shutdown for a server you manage: call it after `server.close()`, and it resolves to `true`
+once no request or `waitUntil` work is left, or `false` after `timeout` milliseconds. `toRequest(incoming, origin?)` and
 `sendResponse(response, outgoing)` are the two conversions on their own.
 
 ```ts

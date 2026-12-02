@@ -11,6 +11,7 @@ import {
 import { createLogger } from '@edgetime/log';
 import {
   accessLog,
+  bodyLimit,
   type RateLimiter,
   rateLimit,
   requestId,
@@ -29,8 +30,8 @@ export interface AppEnv {
   JWT_ISSUER: string;
   JWT_AUDIENCE: string;
   JWT_SECRET: string;
-  /** The client address used as the key for the general limit. */
-  clientAddress(request: Request): string;
+  /** The client address used as the key for the general limit; `undefined` when it is unknown. */
+  clientAddress(request: Request): string | undefined;
   /** A general limit on every request. */
   apiLimit?: RateLimiter;
   /** An exact per-caller limit on creating reports. */
@@ -148,10 +149,17 @@ const health: Extension<{ vars: { requestId: string } }> = (router) => {
 
 export const app: Router<App> = new Router<App>()
   .use(requestId(), accessLog({ logger: log }), secureHeaders())
-  // The limit covers the API only, so no client can make health probes fail.
+  // The limit covers the API only, so no client can make health probes fail. A deployment that
+  // lost its limiter answers 503 instead of serving the API unlimited.
   .use(
     '/v1',
-    rateLimit<App>({ limiter: (c) => c.env.apiLimit, key: (c) => c.env.clientAddress(c.req) }),
+    rateLimit<App>({
+      limiter: (c) => c.env.apiLimit,
+      key: (c) => c.env.clientAddress(c.req),
+      required: true,
+    }),
+    // No route accepts more than this, however the body is sent or read.
+    bodyLimit(256 * 1024),
   )
   .extend(health)
   .mount('/v1', v1)

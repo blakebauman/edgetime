@@ -31,7 +31,9 @@ for what each package does and how they fit together.
   as an option, an `Extension`, an error mapping or a log sink. Do not add a second mechanism for
   something one of these covers.
 - Anything that takes settings validates them when it is created and throws there. Anything that
-  takes a callback guards it, so a callback that throws cannot change the outcome.
+  takes a callback guards it, so a callback that throws cannot change the outcome. A callback that
+  decides access (authentication, rate limiting, CORS) fails closed: when it throws, the request
+  is refused, or the permission is withheld, as if it had said no.
 - Anything that reads or holds data has a bound: bytes, items, keys or time.
 
 ## Layout
@@ -59,6 +61,8 @@ pnpm test:workers
 
 Run one test file with `node --test packages/router/test/router.test.ts`, or filter by name with
 `--test-name-pattern`. When a change touches routing or dispatch, run `pnpm bench` before and
-after. When it adds code to an entry point, check `pnpm size`.
+after; when it touches `packages/node`, run `pnpm bench:node`. When it adds code to an entry
+point, check `pnpm size`. Parsers have seeded property tests (`test/properties.test.ts`); extend
+them when a parser changes.
 
 When you change a package's exports, update the README in the same change.
