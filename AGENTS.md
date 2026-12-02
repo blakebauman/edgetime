@@ -65,4 +65,7 @@ after; when it touches `packages/node`, run `pnpm bench:node`. When it adds code
 point, check `pnpm size`. Parsers have seeded property tests (`test/properties.test.ts`); extend
 them when a parser changes.
 
+CI runs `pnpm coverage` instead of `pnpm test`: it fails below 95% of lines or 90% of branches
+or functions. New dependencies must have been published for three days (`minimumReleaseAge`).
+
 When you change a package's exports, update the README in the same change.
