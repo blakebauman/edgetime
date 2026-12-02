@@ -2,6 +2,7 @@ import { exports } from 'cloudflare:workers';
 import { connectingIp } from '@edgetime/cloudflare';
 import { durableRateLimiter } from '@edgetime/cloudflare/durable';
 import { flag, required } from '@edgetime/config';
+import { memoryRateLimiter, withFallback } from '@edgetime/middleware';
 import { perEnv } from '@edgetime/router';
 import { type AppEnv, app } from './app.ts';
 
@@ -22,7 +23,8 @@ const dependencies = perEnv((env: Env): AppEnv => {
     JWT_AUDIENCE: required(env, 'JWT_AUDIENCE'),
     JWT_SECRET: required(env, 'JWT_SECRET'),
     clientAddress: connectingIp,
-    apiLimit: env.API_LIMIT,
+    // If the binding fails, each isolate keeps a rough limit of its own until it recovers.
+    apiLimit: withFallback(env.API_LIMIT, memoryRateLimiter({ limit: 300, period: 60 })),
     files: env.FILES,
     ...(replica ? { filesReplica: replica } : {}),
     ...(flag(env.STRICT_LIMIT_ENABLED)

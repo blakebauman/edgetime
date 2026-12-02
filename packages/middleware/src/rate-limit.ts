@@ -55,6 +55,119 @@ export interface RateLimitOptions<T extends AppTypes> {
   headers?: boolean;
   /** The policy name in the `RateLimit` header. Defaults to `default`. */
   policy?: string;
+  /**
+   * Milliseconds the limiter has to answer before the call counts as failed. Defaults to 1000;
+   * at most 60 000.
+   */
+  timeout?: number;
+  /**
+   * What to do when the limiter throws or does not answer in time. `reject` (the default)
+   * answers 503. `allow` lets the request through unlimited, for routes where staying available
+   * matters more than the limit. To keep a rough limit during an outage, wrap the limiter with
+   * {@link withFallback} instead.
+   */
+  onLimiterError?: 'reject' | 'allow';
+  /**
+   * Told about every limiter failure, whichever way the request goes, so an outage is not
+   * silent. A callback that throws is ignored.
+   */
+  onError?: (error: unknown, c: Context<T>) => void;
+}
+
+/** What {@link enforceRateLimit} takes besides the limiter and key. */
+export interface EnforceRateLimitOptions {
+  retryAfter?: number;
+  detail?: string;
+  headers?: boolean;
+  policy?: string;
+  timeout?: number;
+  onLimiterError?: 'reject' | 'allow';
+  onError?: ((error: unknown) => void) | undefined;
+}
+
+const DEFAULT_TIMEOUT = 1000;
+const MAX_TIMEOUT = 60_000;
+
+function timeoutMs(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_TIMEOUT;
+  if (!(value > 0) || !(value <= MAX_TIMEOUT)) {
+    throw new RangeError(`Rate-limit timeout must be more than 0 and at most ${MAX_TIMEOUT} ms`);
+  }
+  return value;
+}
+
+function failureMode(value: string | undefined): 'reject' | 'allow' {
+  if (value === undefined) return 'reject';
+  if (value !== 'reject' && value !== 'allow') {
+    throw new TypeError('onLimiterError must be "reject" or "allow"');
+  }
+  return value;
+}
+
+/** Calls a reporting callback without letting it change the outcome. */
+function report(onError: ((error: unknown) => void) | undefined, error: unknown): void {
+  if (typeof onError !== 'function') return;
+  try {
+    onError(error);
+  } catch {
+    // Reporting must not decide the request.
+  }
+}
+
+/** The limiter's answer, or a rejection when it throws or takes longer than `ms`. */
+async function limitWithin(
+  limiter: RateLimiter,
+  key: string,
+  ms: number,
+): Promise<RateLimitResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Rate limiter did not answer within ${ms} ms`)), ms);
+  });
+  try {
+    // Called inside the promise chain, so a limiter that throws synchronously is a rejection.
+    return await Promise.race([Promise.resolve().then(() => limiter.limit({ key })), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface FallbackOptions {
+  /** Milliseconds `primary` has to answer before `fallback` is asked. Defaults to 1000. */
+  timeout?: number;
+  /** Told each time `primary` fails. A callback that throws is ignored. */
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * A limiter that asks `primary` and, when it throws or does not answer in time, asks `fallback`
+ * instead, usually a {@link memoryRateLimiter} with a similar limit. During an outage of a shared
+ * limiter, each instance then enforces its own rough limit rather than none. If `fallback` fails
+ * too, the call fails and the route's `onLimiterError` decides.
+ */
+export function withFallback(
+  primary: RateLimiter,
+  fallback: RateLimiter,
+  options: FallbackOptions = {},
+): RateLimiter {
+  if (typeof primary?.limit !== 'function' || typeof fallback?.limit !== 'function') {
+    throw new TypeError('withFallback needs two rate limiters');
+  }
+  const ms = timeoutMs(options.timeout);
+  const { onError } = options;
+  if (onError !== undefined && typeof onError !== 'function') {
+    throw new TypeError('withFallback onError must be a function');
+  }
+  return {
+    async limit({ key }) {
+      try {
+        return await limitWithin(primary, key, ms);
+      } catch (error) {
+        report(onError, error);
+        return limitWithin(fallback, key, ms);
+      }
+    },
+  };
 }
 
 /** A year. A limiter that reports a reset further away is not trusted for `Retry-After`. */
@@ -97,16 +210,19 @@ function retryAfterSeconds(value: number | undefined): string {
 /**
  * Counts one request against `key` and throws a 429 with `Retry-After` when the limiter refuses
  * it. Use it inside a handler when the key depends on input the handler has parsed. An
- * `undefined` limiter allows the request. Only a result of `success: true` lets it through, and
- * a limiter that fails is answered with 503. Resolves to what the limiter reported.
+ * `undefined` limiter allows the request. Only a result of `success: true` lets it through. A
+ * limiter that throws or takes longer than `timeout` is answered with 503, or lets the request
+ * through with `onLimiterError: 'allow'`. Resolves to what the limiter reported.
  */
 export async function enforceRateLimit(
   limiter: RateLimiter | undefined,
   key: string,
-  options: { retryAfter?: number; detail?: string; headers?: boolean; policy?: string } = {},
+  options: EnforceRateLimitOptions = {},
 ): Promise<RateLimitResult | undefined> {
   const retryAfter = retryAfterSeconds(options.retryAfter);
   const policy = policyName(options.policy);
+  const ms = timeoutMs(options.timeout);
+  const mode = failureMode(options.onLimiterError);
   if (!limiter) return undefined;
   // A key that is missing would put every caller in one bucket, or none.
   if (typeof key !== 'string' || key === '') {
@@ -114,8 +230,10 @@ export async function enforceRateLimit(
   }
   let result: RateLimitResult;
   try {
-    result = await limiter.limit({ key });
+    result = await limitWithin(limiter, key, ms);
   } catch (error) {
+    report(options.onError, error);
+    if (mode === 'allow') return undefined;
     throw failClosed(error);
   }
   if (result?.success === true) return result;
@@ -160,6 +278,12 @@ export function rateLimit<T extends AppTypes = AppTypes>(
   if (missing !== 'reject' && missing !== 'skip') {
     throw new TypeError('rateLimit onMissingKey must be "reject" or "skip"');
   }
+  timeoutMs(options.timeout);
+  failureMode(options.onLimiterError);
+  const { onError } = options;
+  if (onError !== undefined && typeof onError !== 'function') {
+    throw new TypeError('rateLimit onError must be a function');
+  }
   const { required } = options;
   if (required !== undefined && typeof required !== 'boolean' && typeof required !== 'function') {
     throw new TypeError('rateLimit required must be a boolean or a function');
@@ -185,7 +309,10 @@ export function rateLimit<T extends AppTypes = AppTypes>(
       if (missing === 'skip') return next();
       throw new HttpError(503, { cause: new Error('The rate-limit key is missing') });
     }
-    const result = await enforceRateLimit(limiter, key, options);
+    const result = await enforceRateLimit(limiter, key, {
+      ...options,
+      onError: onError && ((error) => onError(error, c)),
+    });
     const response = await next();
     const header = options.headers && result ? rateLimitHeader(policy, result) : undefined;
     if (header === undefined) return response;

@@ -7,8 +7,10 @@ import {
   cors,
   enforceRateLimit,
   memoryRateLimiter,
+  type RateLimiter,
   rateLimit,
   secureHeaders,
+  withFallback,
 } from '../src/index.ts';
 
 test('cors with "*" answers the same with and without an Origin', async () => {
@@ -117,4 +119,83 @@ test('secureHeaders sends a locked-down CSP by default and lets an app replace i
     .get('/', (c) => c.html('<p>hi</p>'));
   const page = await site.fetch(new Request('http://x/'));
   assert.equal(page.headers.get('content-security-policy'), "default-src 'self'");
+});
+
+const down: RateLimiter = {
+  limit: async () => {
+    throw new Error('limiter down');
+  },
+};
+const hanging: RateLimiter = { limit: () => new Promise(() => {}) };
+
+test('a failing or slow limiter is refused by default and allowed when asked', async () => {
+  const seen: unknown[] = [];
+  const app = (limiter: RateLimiter, mode?: 'reject' | 'allow') =>
+    new Router()
+      .use(
+        rateLimit({
+          limiter: () => limiter,
+          key: () => 'k',
+          timeout: 20,
+          ...(mode ? { onLimiterError: mode } : {}),
+          onError: (error) => {
+            seen.push(error);
+            throw new Error('a reporter that throws changes nothing');
+          },
+        }),
+      )
+      .get('/', (c) => c.text('ok'))
+      .onError(errorHandler());
+  assert.equal((await app(down).fetch(new Request('http://x/'))).status, 503);
+  assert.equal((await app(hanging).fetch(new Request('http://x/'))).status, 503);
+  assert.equal((await app(down, 'allow').fetch(new Request('http://x/'))).status, 200);
+  assert.equal((await app(hanging, 'allow').fetch(new Request('http://x/'))).status, 200);
+  assert.equal(seen.length, 4);
+  assert.match(String(seen[1]), /within 20 ms/);
+  // A limiter that throws before returning a promise is a failure like any other.
+  const sync: RateLimiter = {
+    limit: () => {
+      throw new Error('sync');
+    },
+  };
+  assert.equal((await app(sync, 'allow').fetch(new Request('http://x/'))).status, 200);
+
+  for (const timeout of [0, -1, Number.NaN, 60_001]) {
+    assert.throws(() => rateLimit({ limiter: () => down, key: () => 'k', timeout }), RangeError);
+  }
+  assert.throws(
+    () => rateLimit({ limiter: () => down, key: () => 'k', onLimiterError: 'open' as never }),
+    TypeError,
+  );
+  await assert.rejects(enforceRateLimit(down, 'k', { onLimiterError: 'allow', timeout: 0 }));
+  assert.equal(await enforceRateLimit(down, 'k', { onLimiterError: 'allow' }), undefined);
+});
+
+test('withFallback counts against the fallback while the primary fails', async () => {
+  const failures: unknown[] = [];
+  const limiter = withFallback(hanging, memoryRateLimiter({ limit: 2, period: 60 }), {
+    timeout: 10,
+    onError: (error) => failures.push(error),
+  });
+  assert.equal((await limiter.limit({ key: 'a' })).success, true);
+  assert.equal((await limiter.limit({ key: 'a' })).success, true);
+  assert.equal((await limiter.limit({ key: 'a' })).success, false);
+  assert.equal(failures.length, 3);
+
+  // A working primary is used as is.
+  let primaryCalls = 0;
+  const counting: RateLimiter = {
+    limit: async () => {
+      primaryCalls++;
+      return { success: true };
+    },
+  };
+  const healthy = withFallback(counting, down);
+  assert.equal((await healthy.limit({ key: 'a' })).success, true);
+  assert.equal(primaryCalls, 1);
+
+  // Both failing fails the call, so the route's onLimiterError decides.
+  await assert.rejects(withFallback(down, down).limit({ key: 'a' }), /limiter down/);
+  assert.throws(() => withFallback(down, undefined as never), TypeError);
+  assert.throws(() => withFallback(down, down, { timeout: 0 }), RangeError);
 });

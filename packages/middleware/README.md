@@ -95,6 +95,9 @@ Answers `429` with `Retry-After` once the limiter refuses a key.
 | `headers` | `false` | Send a `RateLimit` header, as in the IETF `ratelimit-headers` draft, with the requests left and the seconds until the window ends, wherever the limiter reported them. |
 | `policy` | `default` | The policy name in that header. |
 | `required` | `false` | Answer `503` when `limiter` returns `undefined`. A function that returns anything but `false` counts as required. |
+| `timeout` | `1000` | Milliseconds the limiter has to answer before the call counts as failed; at most 60 000. |
+| `onLimiterError` | `'reject'` | What to do when the limiter throws or times out: `'reject'` answers `503`, `'allow'` lets the request through unlimited. |
+| `onError` | none | Called with `(error, c)` for every limiter failure, whichever way the request goes. If it throws, the outcome is unchanged. |
 
 When `limiter` returns `undefined` and `required` is off, the request is not limited. That lets
 local runs work without the binding. Set `required: true`, or a function of the context, wherever
@@ -113,11 +116,40 @@ A limiter is anything with `limit({ key })` resolving to `{ success, remaining?,
 where `resetAt` is when the window ends in Unix milliseconds. When a refusal carries a `resetAt`
 within a year, `Retry-After` counts down to it instead of using `retryAfter`.
 
-Every callback fails closed. A `limiter`, `key` or `required` function that throws, or a limiter
-whose `limit()` rejects, refuses the request with `503`, or with the `HttpError` the callback
-threw. Nothing that fails can let a request skip the limit.
+Every callback fails closed. A `limiter`, `key` or `required` function that throws refuses the
+request with `503`, or with the `HttpError` the callback threw.
 
-`enforceRateLimit(limiter, key, { retryAfter?, detail?, headers?, policy? })` does the same check
+A limiter that is reachable but failing is a separate decision, made per route with
+`onLimiterError`. Its `limit()` might reject, throw or not answer within `timeout`. The default,
+`'reject'`, answers `503`. Keep it on limits that guard against abuse or cost: sign-in, one-time
+codes, password resets, sign-ups, and anything that sends messages or calls a paid service.
+`'allow'` suits a general limit that protects capacity, where an outage of the limiter should not
+become an outage of the API. Either way, pass `onError` so the failure is logged rather than
+silent.
+
+`withFallback(primary, fallback, { timeout?, onError? })` keeps a limit in place during an outage.
+It asks `primary` and, when that throws or takes longer than `timeout` (1000 ms by default), asks
+`fallback` instead. The fallback is usually a `memoryRateLimiter` with a similar limit, so each
+instance enforces a rough limit of its own until the shared limiter recovers. If both fail, the
+call fails and the route's `onLimiterError` decides.
+
+```ts
+const apiLimit = withFallback(env.API_LIMIT, memoryRateLimiter({ limit: 300, period: 60 }));
+router.use(
+  '/v1',
+  rateLimit({
+    limiter: () => apiLimit,
+    key: (c) => clientAddress(c.req, 'x-client-ip'),
+    onLimiterError: 'allow',
+    onError: (error) => log.warn('rate limiter failed', { error }),
+  }),
+);
+```
+
+Create the wrapped limiter once, not per request. Otherwise the fallback's counts start over on
+every call.
+
+`enforceRateLimit(limiter, key, { retryAfter?, detail?, headers?, policy?, timeout?, onLimiterError?, onError? })` does the same check
 inside a handler, for a key that depends on input the handler has parsed. It throws the `429` and
 otherwise resolves to what the limiter reported.
 
