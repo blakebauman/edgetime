@@ -21,8 +21,16 @@ export interface RateLimitOptions<T extends AppTypes> {
   /**
    * What to count by, such as the caller's identity or {@link clientAddress}. There is no
    * default, because which header carries the client's address depends on the platform.
+   * `undefined` means the key is not known for this request; see `onMissingKey`.
    */
-  key: (c: Context<T>) => string;
+  key: (c: Context<T>) => string | undefined;
+  /**
+   * What to do when `key` returns `undefined`, such as a request that arrived without the
+   * header carrying the client's address. `reject` (the default) answers 503, since counting
+   * every such request in one shared bucket would let one caller exhaust it for all the others.
+   * `skip` lets the request through unlimited, for local runs.
+   */
+  onMissingKey?: 'reject' | 'skip';
   /** Value for `Retry-After`, in seconds. Defaults to 60. */
   retryAfter?: number;
   /** Message sent with the 429. Defaults to `Rate limit exceeded`. */
@@ -61,12 +69,12 @@ export async function enforceRateLimit(
 }
 
 /**
- * The client's address from the header the platform in front of the service sets, or `unknown`
- * when it is absent. Name only a header that platform overwrites on every request; a header the
- * client controls lets callers pick their own rate-limit key.
+ * The client's address from the header the platform in front of the service sets, or `undefined`
+ * when it is absent or empty. Name only a header that platform overwrites on every request; a
+ * header the client controls lets callers pick their own rate-limit key.
  */
-export function clientAddress(request: Request, header: string): string {
-  return request.headers.get(header) ?? 'unknown';
+export function clientAddress(request: Request, header: string): string | undefined {
+  return request.headers.get(header) || undefined;
 }
 
 /** Answers 429 with `Retry-After` once the limiter refuses a key. */
@@ -77,6 +85,10 @@ export function rateLimit<T extends AppTypes = AppTypes>(
   if (typeof options.limiter !== 'function' || typeof options.key !== 'function') {
     throw new TypeError('rateLimit needs limiter and key functions');
   }
+  const missing = options.onMissingKey ?? 'reject';
+  if (missing !== 'reject' && missing !== 'skip') {
+    throw new TypeError('rateLimit onMissingKey must be "reject" or "skip"');
+  }
   return async (c, next) => {
     const limiter = options.limiter(c);
     if (!limiter) {
@@ -84,9 +96,14 @@ export function rateLimit<T extends AppTypes = AppTypes>(
       if (typeof required === 'function' ? required(c) : required) {
         throw new HttpError(503, { cause: new Error('No rate limiter is bound') });
       }
-    } else {
-      await enforceRateLimit(limiter, options.key(c), options);
+      return next();
     }
+    const key = options.key(c);
+    if (key === undefined) {
+      if (missing === 'skip') return next();
+      throw new HttpError(503, { cause: new Error('The rate-limit key is missing') });
+    }
+    await enforceRateLimit(limiter, key, options);
     return next();
   };
 }
@@ -97,8 +114,9 @@ export interface MemoryRateLimiterOptions {
   /** Window length in seconds. */
   period: number;
   /**
-   * The most keys tracked at once. Defaults to 10 000. Past it, expired windows are dropped and
-   * then the oldest ones, so memory stays bounded however many distinct keys arrive.
+   * The most keys tracked at once. Defaults to 10 000. Past it, expired windows are dropped, and
+   * while every tracked window is live, new keys share one overflow window with the same limit.
+   * Memory stays bounded and no live count is ever reset.
    */
   maxKeys?: number;
   now?: () => number;
@@ -129,6 +147,7 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
   const windowMs = options.period * 1000;
   const windows = new Map<string, { start: number; count: number }>();
   let lastSweep = now();
+  let overflow: { start: number; count: number } | undefined;
   return {
     limit({ key: name }) {
       // A long key is cut, so the keys held are bounded in size as well as in number.
@@ -142,15 +161,18 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
       if (!window || time - window.start >= windowMs) {
         if (!window && windows.size >= maxKeys) {
           for (const [k, w] of windows) if (time - w.start >= windowMs) windows.delete(k);
-          for (const k of windows.keys()) {
-            if (windows.size < maxKeys) break;
-            windows.delete(k);
-          }
         }
-        window = { start: time, count: 0 };
-        // Re-inserted, so the map stays ordered by when each window started.
-        windows.delete(key);
-        windows.set(key, window);
+        if (!window && windows.size >= maxKeys) {
+          // Evicting a live window would reset its count, so a caller cycling through keys could
+          // clear anyone's limit. New keys share one overflow window until room frees up.
+          if (!overflow || time - overflow.start >= windowMs) overflow = { start: time, count: 0 };
+          window = overflow;
+        } else {
+          window = { start: time, count: 0 };
+          // Re-inserted, so the map stays ordered by when each window started.
+          windows.delete(key);
+          windows.set(key, window);
+        }
       }
       window.count++;
       return Promise.resolve({ success: window.count <= options.limit });

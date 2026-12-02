@@ -21,6 +21,7 @@ requestLog.error('charge failed', { error });
 | `level` | `info` | Records below this level are dropped. Levels are `debug`, `info`, `warn` and `error`, in any letter case; any other value throws. |
 | `base` | none | Fields added to every record. |
 | `redact` | `DEFAULT_REDACT` | Words that mark a field as sensitive. A field whose name contains one has its value replaced with `[redacted]`, at any depth. |
+| `scrub` | `true` | Also replaces secrets found inside string values and the message with `[redacted]`; see below. |
 | `sink` | console | Receives each record. The default writes a JSON line with the `console` method for the level. It may be async; a rejection is ignored. |
 
 `DEFAULT_REDACT` is `authorization`, `cookie`, `password`, `passwd`, `secret`, `token`, `apikey`,
@@ -34,8 +35,14 @@ matches only a field of exactly that name, so `key` is redacted and `keyboard` i
 A header entry is redacted by its name in both common shapes: a `[name, value]` pair and a
 `{ name, value }` object. A `URL` is logged without its user, password, query and fragment.
 
-Redaction goes by field name only. A secret inside a message string or under an unrelated name is
-not detected, so keep secrets out of log calls rather than relying on it.
+Values are scrubbed as well, including the message and the message and stack of a logged
+error: `Bearer` and `Basic` credentials, compact JWT and JWE tokens, and the user, password, query
+and fragment of an `http(s)` URL are replaced with `[redacted]`. A word after `Bearer` or `Basic`
+that reads as prose, such as `Bearer token missing`, is kept. `scrubSecrets(text)` applies the same
+rules on its own. Turn it off with `scrub: false`.
+
+Scrubbing recognises those shapes only. A secret in any other form, under a field name not in
+the list, is not detected, so keep secrets out of log calls rather than relying on it.
 
 A logging call never throws, and a record is bounded. Nesting stops at 6 levels, a record holds
 at most 2000 objects and about 64 000 characters of names and values, an object is cut at 200

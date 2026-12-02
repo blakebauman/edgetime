@@ -51,7 +51,7 @@ test('settings are checked when the middleware is made', () => {
 
 test('an async predicate or key never fails open', async () => {
   const open = new Router()
-    .use(cors({ origin: (async () => false) as never, credentials: true }))
+    .use(cors({ origin: (async () => false) as never, credentials: true, allowHeaders: [] }))
     .get('/', (c) => c.text('ok'));
   const response = await open.fetch(
     new Request('http://x/', { headers: { origin: 'https://evil.example' } }),

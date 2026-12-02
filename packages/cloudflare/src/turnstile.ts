@@ -10,7 +10,7 @@ export interface TurnstileOptions {
   /** The token the widget produced, usually the `cf-turnstile-response` form field. */
   token: string | null | undefined;
   /** The visitor's address. */
-  remoteIp?: string;
+  remoteIp?: string | undefined;
   /** Host names the token may have been issued for. Checked when given. */
   hostname?: string | readonly string[];
   /** The widget action the token must carry. Checked when given. */

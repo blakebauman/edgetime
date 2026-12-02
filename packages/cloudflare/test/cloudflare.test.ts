@@ -184,7 +184,7 @@ test('reads the Cloudflare visitor address and Access token headers', async () =
     headers: { 'cf-connecting-ip': '203.0.113.7', 'cf-access-jwt-assertion': 'a.b.c' },
   });
   assert.equal(connectingIp(request), '203.0.113.7');
-  assert.equal(connectingIp(new Request('https://example.test')), 'unknown');
+  assert.equal(connectingIp(new Request('https://example.test')), undefined);
   assert.equal(accessToken(request), 'a.b.c');
   assert.equal(accessToken(new Request('https://example.test')), undefined);
 

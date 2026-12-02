@@ -16,6 +16,7 @@
     "format": "biome check --write .",
     "size": "node scripts/size.mjs",
     "bench": "node scripts/bench-router.mjs",
+    "bench:node": "node scripts/bench-node.mjs",
     "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo",
     "coverage": "node --test --experimental-test-coverage --test-coverage-exclude='**/test/**' --test-coverage-exclude='**/node_modules/**' 'packages/*/test/*.test.ts' 'examples/node/test/*.test.ts'"
   },

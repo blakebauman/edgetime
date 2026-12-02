@@ -59,6 +59,8 @@ pnpm test:workers
 
 Run one test file with `node --test packages/router/test/router.test.ts`, or filter by name with
 `--test-name-pattern`. When a change touches routing or dispatch, run `pnpm bench` before and
-after. When it adds code to an entry point, check `pnpm size`.
+after; when it touches `packages/node`, run `pnpm bench:node`. When it adds code to an entry
+point, check `pnpm size`. Parsers have seeded property tests (`test/properties.test.ts`); extend
+them when a parser changes.
 
 When you change a package's exports, update the README in the same change.

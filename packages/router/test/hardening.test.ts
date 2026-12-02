@@ -82,3 +82,40 @@ test('an extension installs routes and middleware through the public methods', a
   assert.deepEqual(seen, ['tester']);
   assert.throws(() => new Router().extend((async () => {}) as never), /synchronously/);
 });
+
+test('strict parameters refuse decoded values that could leave their place', async () => {
+  const router = new Router()
+    .get('/files/:name', (c) => c.text(c.params.name))
+    .get('/tree/*', (c) => c.text(c.params['*']));
+  const status = async (path: string) =>
+    (await router.fetch(new Request(`http://x${path}`))).status;
+  for (const path of [
+    '/files/..%2Fsecret',
+    '/files/a%2Fb',
+    '/files/a%5Cb',
+    '/files/a%00b',
+    '/tree/a/..%2F..%2Fsecret',
+    '/tree/a%5Cb',
+  ]) {
+    assert.equal(await status(path), 404, path);
+  }
+  for (const path of ['/files/caf%C3%A9', '/files/a%20b', '/tree/a/b/c', '/tree/a%2Fb']) {
+    assert.equal(await status(path), 200, path);
+  }
+  assert.throws(() => new Router({ strictParams: 'yes' as never }), TypeError);
+});
+
+test('replaceRequest swaps the request only for one with the same method and URL', async () => {
+  const router = new Router()
+    .use((c, next) => {
+      assert.throws(() => c.replaceRequest(new Request('http://x/other')), TypeError);
+      assert.throws(() => c.replaceRequest({} as never), TypeError);
+      c.replaceRequest(new Request(c.req, { body: 'replaced', method: 'POST' }));
+      return next();
+    })
+    .post('/', async (c) => c.text(await c.req.text()));
+  const response = await router.fetch(
+    new Request('http://x/', { method: 'POST', body: 'original' }),
+  );
+  assert.equal(await response.text(), 'replaced');
+});

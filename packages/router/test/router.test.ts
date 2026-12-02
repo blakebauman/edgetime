@@ -332,8 +332,11 @@ test('percent-encoding cannot sidestep routes or prefix middleware', async () =>
   assert.equal((await get(router, '/users/%61dmin')).status, 403);
   assert.equal((await get(router, '/files/%2e%2e/files/private/x')).status, 403);
   assert.equal(await (await get(router, '/he%61lth')).text(), '/health');
-  // An encoded slash is data inside one segment, never a separator.
-  assert.equal(await (await get(router, '/users/a%2fb')).text(), 'a/b');
+  // An encoded slash is data inside one segment, never a separator. Decoded into a parameter it
+  // is refused by default, and passed on when strict parameters are switched off.
+  assert.equal((await get(router, '/users/a%2fb')).status, 404);
+  const lenient = new Router({ strictParams: false }).get('/users/:id', (c) => c.text(c.params.id));
+  assert.equal(await (await get(lenient, '/users/a%2fb')).text(), 'a/b');
   assert.equal((await get(router, '/files%2Fprivate/x')).status, 404);
   assert.equal(normalizePath('/a%2fb/%7Euser/%zz/%4'), '/a%2Fb/~user/%25zz/%254');
 

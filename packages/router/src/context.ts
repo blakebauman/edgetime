@@ -15,7 +15,6 @@ function respond(body: string, type: string, init?: number | ResponseInit): Resp
 
 /** Per-request state handed to every middleware and handler. Never shared between requests. */
 export class Context<T extends AppTypes = AppTypes, P = Record<string, string>> {
-  readonly req: Request;
   readonly env: EnvOf<T>;
   readonly ctx: CtxOf<T>;
   /**
@@ -27,16 +26,35 @@ export class Context<T extends AppTypes = AppTypes, P = Record<string, string>> 
   params: P;
   /** The error that produced the current response, if a handler or middleware threw. */
   error: unknown;
+  #req: Request;
   #url: URL | undefined;
   #vars: Map<PropertyKey, unknown> | undefined;
   #lazy: Map<PropertyKey, () => unknown> | undefined;
 
   constructor(req: Request, env: EnvOf<T>, ctx: CtxOf<T>, path: string) {
-    this.req = req;
+    this.#req = req;
     this.env = env;
     this.ctx = ctx;
     this.path = path;
     this.params = {} as P;
+  }
+
+  /** The request. Middleware that wraps its body swaps it with {@link Context.replaceRequest}. */
+  get req(): Request {
+    return this.#req;
+  }
+
+  /**
+   * Hands later middleware and the handler a different request, such as one whose body is
+   * wrapped to enforce a size limit. It must have the same method and URL, so the route that was
+   * matched, `c.path` and `c.params` still describe it.
+   */
+  replaceRequest(request: Request): void {
+    if (!(request instanceof Request)) throw new TypeError('replaceRequest() takes a Request');
+    if (request.method !== this.#req.method || request.url !== this.#req.url) {
+      throw new TypeError('A replacement request must have the same method and URL');
+    }
+    this.#req = request;
   }
 
   /** Parsed lazily: routing never needs it, so requests that skip it don't pay for it. */

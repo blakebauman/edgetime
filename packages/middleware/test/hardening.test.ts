@@ -18,9 +18,9 @@ test('the memory limiter refuses invalid settings and bounds its keys', async ()
   const limiter = memoryRateLimiter({ limit: 1, period: 60, maxKeys: 3 });
   for (const key of ['a', 'b', 'c', 'd'])
     assert.equal((await limiter.limit({ key })).success, true);
-  // `a` was the oldest and made room for `d`; `d` is still counted.
-  assert.equal((await limiter.limit({ key: 'd' })).success, false);
-  assert.equal((await limiter.limit({ key: 'a' })).success, true);
+  // No live window is evicted: `a` keeps its count, and `d` and `e` share the overflow window.
+  assert.equal((await limiter.limit({ key: 'a' })).success, false);
+  assert.equal((await limiter.limit({ key: 'e' })).success, false);
   assert.throws(
     () => rateLimit({ limiter: () => limiter, key: () => 'k', retryAfter: Number.NaN }),
     RangeError,

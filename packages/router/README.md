@@ -38,8 +38,11 @@ the list first and pass only functions.
   escape is treated as a literal percent sign.
 - Registered paths and prefixes are spelled the same way, so `get('/café')` matches a request that
   arrives as `/caf%C3%A9`, and `get('/a{b}')` one that arrives as `/a%7Bb%7D`. A path containing `?`, `#` or a backslash is refused at registration.
-- Parameter values are decoded, so a `:name` or `*` value can contain `/` or `..`. Validate a
-  value before using it as a file or storage key.
+- Parameter values are decoded. By default a request is answered `404` when decoding would give
+  a `:name` value containing `/`, any value with a `.` or `..` segment, a backslash or a NUL, so
+  `/files/..%2Fsecret` cannot reach a `:name` used as a key. `new Router({ strictParams: false })`
+  passes such values through, for routes whose parameters carry encoded slashes; validate them
+  yourself. The setting of the router serving the request applies, including to mounted routes.
 - `get`, `post`, `put`, `patch` and `delete` register one method, `on(method, path, ...)` any
   method, and `all(path, ...)` every method not registered on its own.
 - A path that matches under another method gets `405` with `Allow`. `HEAD` is served from the
@@ -63,6 +66,7 @@ last is the handler.
 | Member | Purpose |
 | --- | --- |
 | `c.req`, `c.env`, `c.ctx` | The request, the environment and the execution context. |
+| `c.replaceRequest(request)` | Hands later middleware and the handler another request with the same method and URL, such as one whose body is wrapped. Anything else throws. |
 | `c.path`, `c.params` | The request path the router matched: still percent-encoded, except that escapes of characters needing none are decoded. And the decoded route parameters. |
 | `c.url`, `c.query(name)`, `c.header(name)` | The parsed URL (built on first use), a query value and a request header. |
 | `c.get(key)`, `c.set(key, value)` | Per-request values, typed by the app's `vars`. |

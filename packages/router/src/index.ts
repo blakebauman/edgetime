@@ -9,6 +9,7 @@ export {
   perEnv,
   RouteError,
   Router,
+  type RouterOptions,
 } from './router.ts';
 export type {
   AppTypes,

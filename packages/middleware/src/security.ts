@@ -9,7 +9,11 @@ export interface CorsOptions {
   origin: '*' | string | readonly string[] | ((origin: string) => boolean);
   /** Methods allowed in preflight. Defaults to the common set. */
   methods?: readonly string[];
-  /** Request headers allowed in preflight. Defaults to echoing what the browser asks for. */
+  /**
+   * Request headers allowed in preflight. Without credentials it defaults to echoing what the
+   * browser asks for; with `credentials` it is required, so a credentialed caller is never
+   * granted every header it names.
+   */
   allowHeaders?: readonly string[];
   /** Response headers scripts may read. */
   exposeHeaders?: readonly string[];
@@ -58,6 +62,9 @@ export function cors(options: CorsOptions): Middleware {
   const { origin } = options;
   if (origin === '*' && options.credentials) {
     throw new TypeError('CORS credentials cannot be combined with origin "*"');
+  }
+  if (options.credentials && options.allowHeaders === undefined) {
+    throw new TypeError('CORS credentials need an explicit allowHeaders list');
   }
   if (typeof origin !== 'function' && origin !== '*') {
     if (typeof origin === 'string') assertOrigin(origin);
@@ -195,18 +202,37 @@ export function sameOrigin(options: SameOriginOptions = {}): Middleware {
 }
 
 /**
- * Rejects requests whose declared `Content-Length` exceeds `maxBytes`, before any handler runs.
- * Bodies without a declared length are bounded when read, by the readers in `@edgetime/http`.
+ * Caps the request body at `maxBytes` for everything after it: the readers in `@edgetime/http`,
+ * `c.req.json()`, `c.req.formData()` or a body passed on to `fetch()`. A declared
+ * `Content-Length` over the limit is refused with 413 before any handler runs. A body without a
+ * usable declared length is counted as it is read, and reading fails with the same 413 once it
+ * passes the limit.
  */
 export function bodyLimit(maxBytes: number): Middleware {
   if (typeof maxBytes !== 'number' || !(maxBytes >= 0)) {
     throw new RangeError('Body limit must be a non-negative number');
   }
+  const tooLarge = (): HttpError =>
+    new HttpError(413, { detail: `Body exceeds the ${maxBytes} byte limit` });
   return (c, next) => {
     const declared = c.header('content-length');
-    if (declared !== null && Number(declared) > maxBytes) {
-      throw new HttpError(413, { detail: `Body exceeds the ${maxBytes} byte limit` });
-    }
+    const length = declared === null ? Number.NaN : Number(declared);
+    if (length > maxBytes) throw tooLarge();
+    // The server frames a body by its declared length, so only an undeclared one needs counting.
+    const body = c.req.body;
+    if (body === null || (declared !== null && /^\d+$/.test(declared.trim()))) return next();
+    let seen = 0;
+    const counted = body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          seen += chunk.byteLength;
+          if (seen > maxBytes) controller.error(tooLarge());
+          else controller.enqueue(chunk);
+        },
+      }),
+    );
+    const init: RequestInit & { duplex?: 'half' } = { body: counted, duplex: 'half' };
+    c.replaceRequest(new Request(c.req, init));
     return next();
   };
 }
