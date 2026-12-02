@@ -7,6 +7,10 @@ updates:
     # Matches minimumReleaseAge in pnpm-workspace.yaml.
     cooldown:
       default-days: 3
+    ignore:
+      # The types follow the Node major in .nvmrc; move them with it, by hand.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       tooling:
         dependency-type: development
