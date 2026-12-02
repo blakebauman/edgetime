@@ -248,3 +248,9 @@ tests or the example. `publishConfig` points published packages at `dist/`.
 
 To run the example locally, copy `examples/api/.dev.vars.example` to `examples/api/.dev.vars`,
 then run `pnpm --filter @edgetime/example-api dev`.
+
+## Releases and security
+
+Packages are published from GitHub Actions with npm provenance; check what you installed with
+`npm audit signatures`. Each GitHub release carries the package tarballs and an SPDX SBOM. Report
+vulnerabilities as described in [SECURITY.md](SECURITY.md).

@@ -14,6 +14,16 @@ catalog:
   "@cloudflare/vite-plugin": 2.0.0-rc.7
   "@cloudflare/vitest-plugin": 1.10.1
   "@cloudflare/workers-types": 5.20261129.1
+# A version must have been published for three days before it is installed, so a compromised
+# release is usually caught and pulled before it reaches this repository.
+minimumReleaseAge: 4320
+# Refuse a version published with weaker provenance than an earlier one of the same package.
+trustPolicy: no-downgrade
+# Fail when a dependency wants to run a build script that is not listed below.
+strictDepBuilds: true
 onlyBuiltDependencies:
   - esbuild
   - workerd
+overrides:
+  # GHSA-37g9-w4hg-h9qr: @cloudflare/vite-plugin pins ws 8.21.0. Drop once it moves past 8.23.0.
+  ws: 8.23.1

@@ -61,4 +61,7 @@ Run one test file with `node --test packages/router/test/router.test.ts`, or fil
 `--test-name-pattern`. When a change touches routing or dispatch, run `pnpm bench` before and
 after. When it adds code to an entry point, check `pnpm size`.
 
+CI runs `pnpm coverage` instead of `pnpm test`: it fails below 95% of lines or 90% of branches
+or functions. New dependencies must have been published for three days (`minimumReleaseAge`).
+
 When you change a package's exports, update the README in the same change.

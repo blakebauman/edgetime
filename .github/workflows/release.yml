@@ -1,0 +1,73 @@
+name: Release
+
+# Publishes every package when a tag such as v0.2.0 is pushed. The tag must match the version in
+# each package.json. Publishing uses npm trusted publishing, so no npm token is stored: configure
+# each package on npmjs.com to trust this workflow and the `npm` environment.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Check, build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Tag matches every package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/check-release-version.mjs "$TAG"
+
+      - name: Checks
+        run: |
+          pnpm lint
+          pnpm check-types
+          pnpm coverage
+          pnpm test:workers
+
+      - name: Build and pack
+        run: |
+          pnpm build
+          pnpm -r --filter './packages/*' pack --pack-destination "$RUNNER_TEMP/packages"
+
+      # The tarballs are made by pnpm, which rewrites workspace and catalog versions, and
+      # published by npm, which signs them with provenance through the workflow's identity.
+      - name: Publish
+        run: |
+          for tarball in "$RUNNER_TEMP"/packages/*.tgz; do
+            npm publish "$tarball" --provenance --access public
+          done
+
+      - name: GitHub release with SBOM
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > "$RUNNER_TEMP/sbom.spdx.json"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "$RUNNER_TEMP/sbom.spdx.json" "$RUNNER_TEMP"/packages/*.tgz
