@@ -17,14 +17,35 @@ export interface CachedOptions {
   key: string;
   /** Freshness lifetime in seconds. */
   ttl: number;
+  /**
+   * Seconds after `ttl` during which an expired entry is still served while a fresh value is
+   * loaded in the background through `waitUntil`, and served instead of an error when `load`
+   * fails. Defaults to 0.
+   */
+  staleWhileRevalidate?: number | undefined;
   /** Receives the cache write so it can finish after the response; usually `ctx.waitUntil`. */
-  waitUntil?: (promise: Promise<unknown>) => void;
+  waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
 }
+
+/** When an entry stops being fresh, in Unix milliseconds. */
+const FRESH_UNTIL = 'x-edgetime-fresh-until';
 
 function cacheUrl(key: string): string {
   // The Cache API is keyed by URL. `.invalid` can never be a real origin.
   // In the query, not the path: a path of `.` or `..` would be normalised away.
   return `https://cache.invalid/?key=${encodeURIComponent(key)}`;
+}
+
+/** Hands `work` to `waitUntil`, and reports whether that worked. */
+function handOff(waitUntil: CachedOptions['waitUntil'], work: Promise<unknown>): boolean {
+  if (!waitUntil) return false;
+  try {
+    waitUntil(work);
+    return true;
+  } catch {
+    // A hand-off that fails, as an unbound `ctx.waitUntil` does, must not lose the work.
+    return false;
+  }
 }
 
 /**
@@ -40,6 +61,10 @@ export async function cached<T>(
   if (!(options.ttl >= 1) || !Number.isFinite(options.ttl)) {
     throw new RangeError('Cache ttl must be a number of seconds, 1 or more');
   }
+  const stale = options.staleWhileRevalidate ?? 0;
+  if (!(stale >= 0) || !Number.isFinite(stale)) {
+    throw new RangeError('Cache staleWhileRevalidate must be zero or a number of seconds');
+  }
   // Anything else would be turned into text, and two callers could then share an entry.
   if (typeof options.key !== 'string' || options.key === '') {
     throw new TypeError('Cache key must be a non-empty string');
@@ -48,48 +73,95 @@ export async function cached<T>(
   // Best effort on both sides: a cache that fails, a key that cannot be encoded or an entry that
   // cannot be read is a miss, and a value that cannot be stored is simply not stored.
   let url: string | undefined;
+  let fallback: { value: T } | undefined;
   try {
     url = cacheUrl(options.key);
     const hit = await cache.match(url);
-    if (hit) return (await hit.json()) as T;
+    if (hit) {
+      const freshUntil = Number(hit.headers.get(FRESH_UNTIL) ?? Number.POSITIVE_INFINITY);
+      const value = (await hit.json()) as T;
+      // An entry without the marker predates it and is fresh for as long as the cache keeps it.
+      if (!(Date.now() >= freshUntil)) return value;
+      if (stale > 0) {
+        fallback = { value };
+        if (options.waitUntil) {
+          const target = url;
+          // Loads and stores the next value, resolving to it as it will read back.
+          const refresh = load().then(async (loaded) => {
+            const entry = serialize(loaded);
+            if (!entry) return loaded;
+            await put(cache, target, entry.text, options);
+            return entry.value;
+          });
+          if (
+            handOff(
+              options.waitUntil,
+              refresh.catch(() => {}),
+            )
+          )
+            return value;
+          // The hand-off failed, so this request waits for the refresh it already started.
+          try {
+            return await refresh;
+          } catch {
+            return value;
+          }
+        }
+      }
+    }
   } catch {
     // Fall through to the source of truth.
   }
 
-  const loaded = await load();
-  if (loaded === undefined || url === undefined) return loaded;
-  let serialized: string;
+  let loaded: T | undefined;
   try {
-    serialized = JSON.stringify(loaded);
-  } catch {
-    return loaded;
+    loaded = await load();
+  } catch (error) {
+    // A stale value is better than an error while it is still within its grace period.
+    if (fallback) return fallback.value;
+    throw error;
   }
-  if (serialized === undefined) return loaded;
+  if (url === undefined) return loaded;
+  const entry = serialize(loaded);
+  if (!entry) return loaded;
+  const write = put(cache, url, entry.text, options);
+  if (!handOff(options.waitUntil, write)) await write;
   // A miss returns what the next hit will: the value as JSON carries it.
-  const value = JSON.parse(serialized) as T;
-  {
-    const target = url;
-    const write = (async () => {
-      await cache.put(
-        target,
-        new Response(serialized, {
-          headers: {
-            'content-type': 'application/json',
-            'cache-control': `max-age=${Math.trunc(options.ttl)}`,
-          },
-        }),
-      );
-    })().catch(() => {});
-    let handed = false;
-    if (options.waitUntil) {
-      try {
-        options.waitUntil(write);
-        handed = true;
-      } catch {
-        // A hand-off that fails, as an unbound `ctx.waitUntil` does, must not lose the value.
-      }
-    }
-    if (!handed) await write;
+  return entry.value;
+}
+
+/** The value as JSON text and as it reads back, or `undefined` when it cannot be stored. */
+function serialize<T>(value: T | undefined): { text: string; value: T } | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? undefined : { text, value: JSON.parse(text) as T };
+  } catch {
+    return undefined;
   }
-  return value;
+}
+
+/** Writes an entry, stamped with when it stops being fresh. Never rejects. */
+async function put(
+  cache: ResponseCache,
+  url: string,
+  serialized: string,
+  options: CachedOptions,
+): Promise<void> {
+  const ttl = Math.trunc(options.ttl);
+  const stale = Math.trunc(options.staleWhileRevalidate ?? 0);
+  try {
+    await cache.put(
+      url,
+      new Response(serialized, {
+        headers: {
+          'content-type': 'application/json',
+          'cache-control': `max-age=${ttl + stale}`,
+          [FRESH_UNTIL]: String(Date.now() + ttl * 1000),
+        },
+      }),
+    );
+  } catch {
+    // Not stored; the value is still good.
+  }
 }

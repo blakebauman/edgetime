@@ -71,6 +71,8 @@ interface Redaction {
   readonly contains: readonly string[];
   readonly exact: ReadonlySet<string>;
   readonly scrub: boolean;
+  /** What each name seen so far was judged, bounded by {@link MAX_CACHED_NAMES}. */
+  readonly names: Map<string, boolean>;
 }
 
 /**
@@ -144,14 +146,23 @@ interface Budget {
   /** Characters still allowed in this record. */
   chars: number;
   /** Objects on the path from the root to the value being visited. */
-  readonly path: WeakSet<object>;
+  readonly path: object[];
 }
 
 const MAX_KEY = 256;
 
+/** Names remembered per logger. Field names repeat from record to record, so few are needed. */
+const MAX_CACHED_NAMES = 1024;
+
 function isSensitive(name: string, redact: Redaction): boolean {
+  const known = redact.names.get(name);
+  if (known !== undefined) return known;
   const normalized = normalizeName(name);
-  return redact.exact.has(normalized) || redact.contains.some((word) => normalized.includes(word));
+  const sensitive =
+    redact.exact.has(normalized) || redact.contains.some((word) => normalized.includes(word));
+  if (redact.names.size >= MAX_CACHED_NAMES) redact.names.clear();
+  redact.names.set(name, sensitive);
+  return sensitive;
 }
 
 function clip(value: string, budget: Budget): string {
@@ -183,7 +194,7 @@ function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budg
     return value;
   }
   if (--budget.left < 0) return '[truncated]';
-  if (budget.path.has(value)) return '[circular]';
+  if (budget.path.includes(value)) return '[circular]';
   // Entries of a Map or Set beyond what a record keeps; they are counted, not copied.
   let extra = 0;
   try {
@@ -208,7 +219,7 @@ function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budg
   if (depth >= MAX_DEPTH) return '[truncated]';
 
   const source = value as object;
-  budget.path.add(source);
+  budget.path.push(source);
   try {
     if (Array.isArray(source)) {
       // A `[name, value]` pair, the shape of a header list entry, is redacted like a field.
@@ -268,7 +279,7 @@ function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budg
     if (left > 0) out['[truncated]'] = `${left} more`;
     return out;
   } finally {
-    budget.path.delete(source);
+    budget.path.pop();
   }
 }
 
@@ -322,6 +333,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   if (typeof scrub !== 'boolean') throw new TypeError('Log scrub must be a boolean');
   const redact: Redaction = {
     scrub,
+    names: new Map(),
     contains: words
       .filter((word) => !word.startsWith('='))
       .map(normalizeName)
@@ -335,6 +347,17 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   };
 
   const build = (bound: LogFields): Logger => {
+    // Bound fields are copied once, when the logger is made, and not again for every record.
+    let fixed: LogFields;
+    try {
+      fixed = sanitize(bound, redact, 0, {
+        left: MAX_VALUES,
+        chars: MAX_CHARS,
+        path: [],
+      }) as LogFields;
+    } catch {
+      fixed = { logError: 'bound fields could not be read' };
+    }
     const write = (level: LogLevel, text: string, fields?: LogFields): void => {
       if (WEIGHT[level] < threshold) return;
       const time = new Date().toISOString();
@@ -347,13 +370,9 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       }
       // Logging must never be the reason a request fails.
       try {
-        const budget: Budget = { left: MAX_VALUES, chars: MAX_CHARS, path: new WeakSet() };
-        // Sanitized separately and merged after, so one unreadable field costs only itself.
-        const safe = {
-          ...(sanitize(bound, redact, 0, budget) as LogFields),
-          ...(fields ? (sanitize(fields, redact, 0, budget) as LogFields) : undefined),
-        };
-        emit({ ...safe, level, message, time });
+        const budget: Budget = { left: MAX_VALUES, chars: MAX_CHARS, path: [] };
+        const safe = fields ? (sanitize(fields, redact, 0, budget) as LogFields) : undefined;
+        emit({ ...fixed, ...safe, level, message, time });
       } catch {
         try {
           emit({ level, message, time, logError: 'record could not be written' });
