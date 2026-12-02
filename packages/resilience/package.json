@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "url": "git+https://github.com/edgetime-dev/edgetime.git",
     "directory": "packages/resilience"
   },
   "description": "Zero-dependency helpers for unreliable calls: retry with backoff, bounded concurrency, fallback reads and replicated writes.",

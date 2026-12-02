@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "url": "git+https://github.com/edgetime-dev/edgetime.git",
     "directory": "packages/log"
   },
   "description": "Zero-dependency structured JSON logger with levels, child loggers and redaction.",

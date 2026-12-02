@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blakebauman/edgetime.git",
+    "url": "git+https://github.com/edgetime-dev/edgetime.git",
     "directory": "packages/http"
   },
   "description": "Zero-dependency HTTP building blocks: problem-details errors, bounded body readers, cookies, conditional requests and schema validation.",
